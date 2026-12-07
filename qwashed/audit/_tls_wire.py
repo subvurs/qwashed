@@ -902,7 +902,7 @@ def _classify_x509_public_key(
         return "x25519", None
     if isinstance(pub, _x448.X448PublicKey):
         return "x448", None
-    return None, None
+    return None, None  # type: ignore[unreachable]  # defensive: future key types
 
 
 def _cert_not_after_iso(cert: x509.Certificate) -> str | None:
@@ -915,8 +915,8 @@ def _cert_not_after_iso(cert: x509.Certificate) -> str | None:
         not_after = cert.not_valid_after_utc  # cryptography >= 42
     except AttributeError:  # pragma: no cover - legacy cryptography
         not_after = cert.not_valid_after
-    if not_after is None:
-        return None
+    # cryptography always returns a datetime here; the Optional return type
+    # is kept for callers that treat "no expiry" as None.
     return not_after.strftime("%Y-%m-%d")
 
 

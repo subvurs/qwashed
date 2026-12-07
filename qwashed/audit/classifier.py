@@ -79,13 +79,16 @@ class AlgorithmTables:
         self._ssh_kex = self._index(raw.get("ssh_key_exchange", {}), lower=True)
         self._ssh_hostkey = self._index(raw.get("ssh_host_key_algorithms", {}), lower=True)
         self._pgp_public_key = self._index(
-            raw.get("pgp_public_key_algorithms", {}), lower=True,
+            raw.get("pgp_public_key_algorithms", {}),
+            lower=True,
         )
         self._smime_public_key = self._index(
-            raw.get("smime_public_key_algorithms", {}), lower=True,
+            raw.get("smime_public_key_algorithms", {}),
+            lower=True,
         )
         self._smime_signature = self._index(
-            raw.get("smime_signature_algorithms", {}), lower=True,
+            raw.get("smime_signature_algorithms", {}),
+            lower=True,
         )
 
     @staticmethod

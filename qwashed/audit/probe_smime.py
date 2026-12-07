@@ -186,7 +186,7 @@ def _classify_public_key(
         return ("x25519", 0, "x25519")
     if isinstance(public_key, x448.X448PublicKey):
         return ("x448", 0, "x448")
-    return ("", 0, "")
+    return ("", 0, "")  # type: ignore[unreachable]  # defensive: future key types
 
 
 def _smime_not_after_iso(cert: x509.Certificate) -> str | None:
@@ -194,8 +194,6 @@ def _smime_not_after_iso(cert: x509.Certificate) -> str | None:
         when = cert.not_valid_after_utc  # cryptography >= 42
     except AttributeError:  # pragma: no cover - legacy cryptography
         when = cert.not_valid_after
-    if when is None:
-        return None
     return when.strftime("%Y-%m-%d")
 
 
@@ -283,9 +281,7 @@ class SmimeProbe(Probe):
             return ProbeResult(
                 target=target,
                 status="malformed",
-                error_detail=(
-                    f"protocol={target.protocol!r} not supported by SmimeProbe"
-                ),
+                error_detail=(f"protocol={target.protocol!r} not supported by SmimeProbe"),
             )
         if not target.key_path:
             return ProbeResult(
@@ -301,9 +297,7 @@ class SmimeProbe(Probe):
             return ProbeResult(
                 target=target,
                 status="unreachable",
-                error_detail=(
-                    f"cannot read smime certificate: {type(exc).__name__}: {exc}"
-                ),
+                error_detail=(f"cannot read smime certificate: {type(exc).__name__}: {exc}"),
                 elapsed_seconds=time.monotonic() - start,
             )
         if not data:
@@ -318,8 +312,7 @@ class SmimeProbe(Probe):
                 target=target,
                 status="malformed",
                 error_detail=(
-                    f"smime certificate file exceeds {MAX_SMIME_BYTES}-byte cap;"
-                    " refusing"
+                    f"smime certificate file exceeds {MAX_SMIME_BYTES}-byte cap; refusing"
                 ),
                 elapsed_seconds=time.monotonic() - start,
             )
@@ -343,12 +336,8 @@ class SmimeProbe(Probe):
             key_exchange_group=info.public_key_algorithm,
             signature_algorithm=info.signature_algorithm,
             extras=extras,
-            public_key_bits=(
-                info.public_key_bits if info.public_key_bits else None
-            ),
-            public_key_algorithm_family=(
-                info.public_key_family or None
-            ),
+            public_key_bits=(info.public_key_bits if info.public_key_bits else None),
+            public_key_algorithm_family=(info.public_key_family or None),
             cert_not_after=info.not_after,
             elapsed_seconds=elapsed,
         )

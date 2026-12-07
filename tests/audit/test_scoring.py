@@ -257,9 +257,7 @@ class TestV02Scoring:
             ),
             prof,
         )
-        assert finding.score == pytest.approx(
-            min(1.0, baseline + V02_BOOST_RSA_LT_MIN), abs=1e-9
-        )
+        assert finding.score == pytest.approx(min(1.0, baseline + V02_BOOST_RSA_LT_MIN), abs=1e-9)
 
     def test_rsa_below_strong_boost(self) -> None:
         # RSA-2048: weak (>=2048 but <3072) -> +V02_BOOST_RSA_LT_STRONG.
@@ -273,9 +271,7 @@ class TestV02Scoring:
             ),
             prof,
         )
-        assert finding.score == pytest.approx(
-            baseline + V02_BOOST_RSA_LT_STRONG, abs=1e-9
-        )
+        assert finding.score == pytest.approx(baseline + V02_BOOST_RSA_LT_STRONG, abs=1e-9)
 
     def test_rsa_at_strong_no_boost(self) -> None:
         # RSA-3072 >= strong threshold -> no key-length boost.
@@ -303,9 +299,7 @@ class TestV02Scoring:
             ),
             prof,
         )
-        assert finding.score == pytest.approx(
-            min(1.0, baseline + V02_BOOST_RSA_LT_MIN), abs=1e-9
-        )
+        assert finding.score == pytest.approx(min(1.0, baseline + V02_BOOST_RSA_LT_MIN), abs=1e-9)
 
     def test_ecc_below_min_boost(self) -> None:
         # ECC-160 < 224 -> +V02_BOOST_ECC_LT_MIN.
@@ -319,9 +313,7 @@ class TestV02Scoring:
             ),
             prof,
         )
-        assert finding.score == pytest.approx(
-            baseline + V02_BOOST_ECC_LT_MIN, abs=1e-9
-        )
+        assert finding.score == pytest.approx(baseline + V02_BOOST_ECC_LT_MIN, abs=1e-9)
 
     def test_ecc_at_min_no_boost(self) -> None:
         prof = _profile()
@@ -347,9 +339,7 @@ class TestV02Scoring:
             ),
             prof,
         )
-        assert finding.score == pytest.approx(
-            baseline + V02_BOOST_CERT_LIFETIME, abs=1e-9
-        )
+        assert finding.score == pytest.approx(baseline + V02_BOOST_CERT_LIFETIME, abs=1e-9)
 
     def test_cert_lifetime_inside_horizon_no_boost(self) -> None:
         prof = _profile()
@@ -371,9 +361,7 @@ class TestV02Scoring:
             _finding_with_probe(category="hybrid_pq", aead=False),
             prof,
         )
-        assert finding.score == pytest.approx(
-            baseline + V02_BOOST_NON_AEAD, abs=1e-9
-        )
+        assert finding.score == pytest.approx(baseline + V02_BOOST_NON_AEAD, abs=1e-9)
 
     def test_aead_true_no_boost(self) -> None:
         prof = _profile()
@@ -401,9 +389,7 @@ class TestV02Scoring:
             ),
             prof,
         )
-        assert finding.score == pytest.approx(
-            baseline + V02_MAX_TOTAL_BOOST, abs=1e-9
-        )
+        assert finding.score == pytest.approx(baseline + V02_MAX_TOTAL_BOOST, abs=1e-9)
 
     def test_per_contribution_clamp_documented(self) -> None:
         # Sanity: V02_BOOST_RSA_LT_MIN equals V02_MAX_PER_CONTRIBUTION
@@ -448,9 +434,7 @@ class TestV02Scoring:
             prof,
         )
         # 3072 < 4096 -> below_min boost.
-        assert finding.score == pytest.approx(
-            min(1.0, baseline + V02_BOOST_RSA_LT_MIN), abs=1e-9
-        )
+        assert finding.score == pytest.approx(min(1.0, baseline + V02_BOOST_RSA_LT_MIN), abs=1e-9)
 
     def test_horizon_override(self) -> None:
         # Custom horizon: pull it back to 2026-01-01 so a 2027 NotAfter
@@ -466,9 +450,7 @@ class TestV02Scoring:
             ),
             prof,
         )
-        assert finding.score == pytest.approx(
-            baseline + V02_BOOST_CERT_LIFETIME, abs=1e-9
-        )
+        assert finding.score == pytest.approx(baseline + V02_BOOST_CERT_LIFETIME, abs=1e-9)
 
     def test_v02_disabled_yields_v01_score(self) -> None:
         # enable_v02_scoring=False -> baseline-only path.
@@ -496,9 +478,7 @@ class TestV02PropertyEnvelope:
         category=st.sampled_from(["classical", "hybrid_pq", "pq_only", "unknown"]),
         rsa_bits=st.one_of(st.none(), st.integers(min_value=512, max_value=8192)),
         ecc_bits=st.one_of(st.none(), st.integers(min_value=128, max_value=521)),
-        not_after=st.sampled_from(
-            [None, "2024-01-01", "2027-01-01", "2031-06-15", "2099-12-31"]
-        ),
+        not_after=st.sampled_from([None, "2024-01-01", "2027-01-01", "2031-06-15", "2099-12-31"]),
         aead=st.one_of(st.none(), st.booleans()),
         family=st.sampled_from(["rsa", "dsa", "ec", "", None]),
     )

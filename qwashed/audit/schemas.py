@@ -154,8 +154,7 @@ class AuditTarget(StrictBaseModel):
         else:
             if self.port < 1:
                 raise ValueError(
-                    f"protocol={self.protocol!r} requires a 'port' in [1, 65535], "
-                    f"got {self.port}",
+                    f"protocol={self.protocol!r} requires a 'port' in [1, 65535], got {self.port}",
                 )
             if self.key_path is not None:
                 raise ValueError(

@@ -6,10 +6,12 @@
 # Jobs:
 #   - lint:        ruff check + ruff format --check
 #   - typecheck:   mypy --strict on qwashed/
-#   - test:        pytest across (3.11, 3.12, 3.13) x (ubuntu-latest, macos-14)
+#   - test:        pytest across (3.11, 3.12, 3.13) x (ubuntu-latest, macos-latest)
 #   - test-no-net: pytest with network disabled to enforce no-telemetry policy
 #
-# macos-14 is the Apple Silicon (arm64) runner. Linux is x86_64.
+# macos-latest is the Apple Silicon (arm64) runner. GitHub retired the
+# macos-14 label in late 2026 (jobs were cancelled with "configuration
+# 'macos-14-arm64-us-default' is not supported"). Linux is x86_64.
 # Windows is best-effort and not in CI for v0.1.
 
 name: CI
@@ -79,7 +81,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-14]
+        os: [ubuntu-latest, macos-latest]
         python: ["3.11", "3.12", "3.13"]
 
     steps:
@@ -96,7 +98,7 @@ jobs:
           # liboqs-python is a thin ctypes wrapper around the upstream
           # liboqs C library — it does NOT bundle liboqs.{so,dylib}.
           # Ubuntu does not ship liboqs in its main repos, and Homebrew's
-          # liboqs bottle on macos-14 lands in /opt/homebrew/Cellar but
+          # liboqs bottle on the macOS runner lands in /opt/homebrew/Cellar but
           # the symlink into /opt/homebrew/lib is not always created
           # (the loader then falls back to its self-install path which
           # cannot write to /opt/homebrew without sudo).

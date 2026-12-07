@@ -16,7 +16,6 @@ from qwashed.audit.probe_pgp import (
 )
 from qwashed.audit.schemas import AuditTarget
 
-
 # ---------------------------------------------------------------------------
 # Fixture builders: hand-roll OpenPGP public-key packets so we can exercise
 # every algorithm path without depending on gpg / pgpy / sequoia.
@@ -48,10 +47,7 @@ def _mpi(value: int, declared_bits: int | None = None) -> bytes:
     If ``declared_bits`` is set, override the bit-length field (lets tests
     check the bucketing logic with sub-power-of-two sizes).
     """
-    if value == 0:
-        bit_length = 0
-    else:
-        bit_length = value.bit_length()
+    bit_length = 0 if value == 0 else value.bit_length()
     if declared_bits is not None:
         bit_length = declared_bits
     byte_length = (bit_length + 7) // 8
@@ -107,13 +103,7 @@ def _build_dsa_2048_key() -> bytes:
     q_val = 1 << 255
     g_val = 2
     y_val = 3
-    body = (
-        _v4_packet_header(algo=17)
-        + _mpi(p_val)
-        + _mpi(q_val)
-        + _mpi(g_val)
-        + _mpi(y_val)
-    )
+    body = _v4_packet_header(algo=17) + _mpi(p_val) + _mpi(q_val) + _mpi(g_val) + _mpi(y_val)
     return _new_format_packet(tag=6, body=body)
 
 

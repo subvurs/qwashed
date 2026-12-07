@@ -134,8 +134,7 @@ _ROADMAP_BASELINE: Final[dict[tuple[str, Category], list[str]]] = {
         "If the algorithm wire-name is genuinely missing from the "
         "Qwashed tables, capture it and submit it via the Qwashed "
         "issue tracker.",
-        "Treat the key as classical-equivalent until the algorithm is "
-        "recognized.",
+        "Treat the key as classical-equivalent until the algorithm is recognized.",
     ],
     ("smime", "classical"): [
         "Once your CA supports it, request a hybrid Ed25519+ML-DSA-65 "

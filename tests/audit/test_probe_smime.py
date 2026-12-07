@@ -32,7 +32,6 @@ from qwashed.audit.probe_smime import (
 )
 from qwashed.audit.schemas import AuditTarget
 
-
 # ---------------------------------------------------------------------------
 # Fixture builders: build self-signed leaf certs in-memory using
 # cryptography. PEM and DER bytes are returned so we can drive both
@@ -41,7 +40,7 @@ from qwashed.audit.schemas import AuditTarget
 
 
 def _now() -> datetime.datetime:
-    return datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    return datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
 
 
 def _name() -> x509.Name:
@@ -55,10 +54,11 @@ def _name() -> x509.Name:
 
 def _build_self_signed(
     private_key,
-    sig_hash=hashes.SHA256(),
+    sig_hash: hashes.HashAlgorithm | None = None,
     *,
     rsa_pss: bool = False,
 ) -> x509.Certificate:
+    sig_hash = sig_hash or hashes.SHA256()
     builder = (
         x509.CertificateBuilder()
         .subject_name(_name())

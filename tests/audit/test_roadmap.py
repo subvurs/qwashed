@@ -24,7 +24,7 @@ def _finding(
             host="alice@example.org",
             port=0,
             protocol=protocol,
-            key_path="/tmp/dummy.key",
+            key_path="/tmp/dummy.key",  # noqa: S108 — placeholder path, never opened
         )
     else:
         target = AuditTarget(host="x.example", port=443, protocol=protocol)  # type: ignore[arg-type]

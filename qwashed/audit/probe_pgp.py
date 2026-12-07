@@ -294,9 +294,7 @@ def _classify_algorithm(algo: int, material: bytes) -> PgpKeyInfo:
         bits = _read_first_mpi_bit_length(material)
         if bits == 0:
             return PgpKeyInfo(algo, "elgamal", 0, "elgamal")
-        return PgpKeyInfo(
-            algo, f"elgamal_{_bucket_elgamal_bits(bits)}", bits, "elgamal"
-        )
+        return PgpKeyInfo(algo, f"elgamal_{_bucket_elgamal_bits(bits)}", bits, "elgamal")
     if algo == _ALGO_ECDSA:
         curve = _read_oid_curve(material)
         if curve:
@@ -425,9 +423,7 @@ class PgpProbe(Probe):
             return ProbeResult(
                 target=target,
                 status="malformed",
-                error_detail=(
-                    f"protocol={target.protocol!r} not supported by PgpProbe"
-                ),
+                error_detail=(f"protocol={target.protocol!r} not supported by PgpProbe"),
             )
         if not target.key_path:
             return ProbeResult(
@@ -457,9 +453,7 @@ class PgpProbe(Probe):
             return ProbeResult(
                 target=target,
                 status="malformed",
-                error_detail=(
-                    f"pgp key file exceeds {MAX_PGP_BYTES}-byte cap; refusing"
-                ),
+                error_detail=(f"pgp key file exceeds {MAX_PGP_BYTES}-byte cap; refusing"),
                 elapsed_seconds=time.monotonic() - start,
             )
         info = parse_primary_public_key(data)

@@ -30,7 +30,7 @@ def _pgp_target() -> AuditTarget:
         host="alice@example.org",
         port=0,
         protocol="pgp",
-        key_path="/tmp/dummy.asc",
+        key_path="/tmp/dummy.asc",  # noqa: S108 — placeholder path, never opened
     )
 
 
@@ -39,7 +39,7 @@ def _smime_target() -> AuditTarget:
         host="alice@example.org",
         port=0,
         protocol="smime",
-        key_path="/tmp/dummy.pem",
+        key_path="/tmp/dummy.pem",  # noqa: S108 — placeholder path, never opened
     )
 
 

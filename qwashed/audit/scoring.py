@@ -174,8 +174,7 @@ def _resolve_key_length_thresholds(
     ecc_min = int(overrides.get("ecc_minimum", DEFAULT_ECC_MIN_BITS))
     if rsa_strong < rsa_min:
         raise ConfigurationError(
-            f"key_length_thresholds.rsa_strong ({rsa_strong}) must be >= "
-            f"rsa_minimum ({rsa_min})",
+            f"key_length_thresholds.rsa_strong ({rsa_strong}) must be >= rsa_minimum ({rsa_min})",
             error_code="audit.scoring.bad_thresholds",
         )
     if rsa_min <= 0 or rsa_strong <= 0 or ecc_min <= 0:
@@ -191,8 +190,7 @@ def _resolve_cert_horizon(profile: ThreatProfile) -> str:
     # Cheap shape check -- full datetime parsing is the caller's concern.
     if len(horizon) < 10 or horizon[4] != "-" or horizon[7] != "-":
         raise ConfigurationError(
-            f"cert_lifetime_horizon must look like 'YYYY-MM-DD', got "
-            f"{horizon!r}",
+            f"cert_lifetime_horizon must look like 'YYYY-MM-DD', got {horizon!r}",
             error_code="audit.scoring.bad_horizon",
         )
     return horizon
@@ -224,8 +222,7 @@ def _compute_v02_boosts(
                     (
                         "key_length",
                         V02_BOOST_RSA_LT_MIN,
-                        f"{family.upper()}-{bits} below "
-                        f"rsa_minimum ({rsa_min})",
+                        f"{family.upper()}-{bits} below rsa_minimum ({rsa_min})",
                     )
                 )
             elif bits < rsa_strong:
@@ -233,8 +230,7 @@ def _compute_v02_boosts(
                     (
                         "key_length",
                         V02_BOOST_RSA_LT_STRONG,
-                        f"{family.upper()}-{bits} below "
-                        f"rsa_strong ({rsa_strong})",
+                        f"{family.upper()}-{bits} below rsa_strong ({rsa_strong})",
                     )
                 )
         elif family == "ec":
@@ -257,8 +253,7 @@ def _compute_v02_boosts(
                 (
                     "cert_lifetime",
                     V02_BOOST_CERT_LIFETIME,
-                    f"NotAfter={probe.cert_not_after} > "
-                    f"horizon={horizon}",
+                    f"NotAfter={probe.cert_not_after} > horizon={horizon}",
                 )
             )
 
@@ -305,10 +300,7 @@ def _clamp_total_boost(
     if total <= V02_MAX_TOTAL_BOOST:
         return total, boosts
     scale = V02_MAX_TOTAL_BOOST / total
-    scaled = [
-        (name, delta * scale, f"{why} [clamped]")
-        for name, delta, why in boosts
-    ]
+    scaled = [(name, delta * scale, f"{why} [clamped]") for name, delta, why in boosts]
     return V02_MAX_TOTAL_BOOST, scaled
 
 
@@ -346,9 +338,7 @@ def score_finding(
 
     rationale = finding.rationale
     if boosts:
-        contribs = ", ".join(
-            f"{name}+{delta:.3f} ({why})" for name, delta, why in boosts
-        )
+        contribs = ", ".join(f"{name}+{delta:.3f} ({why})" for name, delta, why in boosts)
         rationale = f"{rationale}; v0.2 boosts: {contribs}"
 
     return finding.model_copy(

@@ -164,7 +164,11 @@ def _classify_public_key(
     used by the v0.2 scorer.
     """
     try:
-        public_key = cert.public_key()
+        # Typed as ``object`` on purpose: cryptography's stubs declare a closed
+        # union of key classes, so an exhaustive isinstance chain makes the
+        # defensive fallback 'unreachable' under some stub versions and reachable
+        # under others; ``object`` keeps mypy --strict stable across both.
+        public_key: object = cert.public_key()
     except (ValueError, UnsupportedAlgorithm):
         return ("", 0, "")
 
@@ -186,7 +190,7 @@ def _classify_public_key(
         return ("x25519", 0, "x25519")
     if isinstance(public_key, x448.X448PublicKey):
         return ("x448", 0, "x448")
-    return ("", 0, "")  # type: ignore[unreachable]  # defensive: future key types
+    return ("", 0, "")
 
 
 def _smime_not_after_iso(cert: x509.Certificate) -> str | None:

@@ -887,7 +887,15 @@ def _classify_x509_public_key(
         x25519 as _x25519,
     )
 
-    pub = cert.public_key()
+    # Typed as ``object`` on purpose: cryptography's stubs declare a closed
+
+    # union of key classes, so an exhaustive isinstance chain makes the
+
+    # defensive fallback 'unreachable' under some stub versions and reachable
+
+    # under others; ``object`` keeps mypy --strict stable across both.
+
+    pub: object = cert.public_key()
     if isinstance(pub, rsa.RSAPublicKey):
         return "rsa", pub.key_size
     if isinstance(pub, dsa.DSAPublicKey):
@@ -902,7 +910,7 @@ def _classify_x509_public_key(
         return "x25519", None
     if isinstance(pub, _x448.X448PublicKey):
         return "x448", None
-    return None, None  # type: ignore[unreachable]  # defensive: future key types
+    return None, None
 
 
 def _cert_not_after_iso(cert: x509.Certificate) -> str | None:

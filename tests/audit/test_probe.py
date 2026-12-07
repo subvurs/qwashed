@@ -273,16 +273,24 @@ class TestNativeTlsProbe:
         target = AuditTarget(host="127.0.0.1", port=loopback_tls_server)
         probe = NativeTlsProbe(timeout_seconds=5.0)
         result = probe.probe(target)
-        # Loopback server is a self-signed RSA cert; modern OpenSSL will
-        # negotiate TLS 1.3 with X25519 by default. Either TLS 1.2 or 1.3
+        # Loopback server is a self-signed RSA cert. Either TLS 1.2 or 1.3
         # is acceptable; both must populate version + cipher + signature.
-        assert result.status == "ok"
+        # The KEX group depends on the OpenSSL that Python's ssl module is
+        # linked against: OpenSSL < 3.5 negotiates our X25519 share;
+        # OpenSSL >= 3.5 prefers X25519MLKEM768 by default, answers with a
+        # HelloRetryRequest, and the probe (0.2.0a2+) completes the hybrid
+        # handshake. Both are correct observations of the same server.
+        assert result.status == "ok", result.error_detail
         assert result.negotiated_protocol_version in {"TLSv1.2", "TLSv1.3"}
         assert result.cipher_suite  # IANA name, non-empty
         assert result.signature_algorithm  # leaf cert signed sha256WithRSA
-        # If we negotiated TLS 1.3 we must have the KEX group too.
         if result.negotiated_protocol_version == "TLSv1.3":
-            assert result.key_exchange_group == "X25519"
+            assert result.key_exchange_group in {"X25519", "X25519MLKEM768"}
+            if result.key_exchange_group == "X25519MLKEM768":
+                assert result.extras.get("hrr") == "true"
+                assert result.extras.get("handshake_completed") == "true"
+            else:
+                assert "hrr" not in result.extras
         assert result.elapsed_seconds >= 0.0
         assert result.error_detail == ""
 

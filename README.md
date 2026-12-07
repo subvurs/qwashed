@@ -110,6 +110,14 @@ Wheels are published for macOS arm64 and Linux x86_64. On other platforms you
 may need to install liboqs first (`brew install liboqs` on macOS, package manager
 or build from source elsewhere).
 
+> **TLS audit and hybrid key exchange (v0.2.0a2).** Most large sites now
+> prefer the post-quantum hybrid group `X25519MLKEM768` and answer a
+> classical-only ClientHello with a HelloRetryRequest. `qwashed audit` handles
+> that retry; with the `audit-pq` extra (liboqs) it completes the hybrid
+> handshake and reads the certificate, without it the retry is still recorded
+> as evidence that the server supports hybrid key exchange
+> (`extras.handshake_completed = "false"`).
+
 Verify a downloaded release before installing from a third-party mirror —
 see [`docs/VERIFY_RELEASE.md`](./docs/VERIFY_RELEASE.md).
 

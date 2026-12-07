@@ -144,9 +144,7 @@ class StdlibTlsProbe(Probe):
                     # stdlib does not expose negotiated group / sig
                     key_exchange_group="",
                     signature_algorithm="",
-                    aead=_classify_tls_aead(
-                        version_str=version, cipher_name=cipher_name
-                    ),
+                    aead=_classify_tls_aead(version_str=version, cipher_name=cipher_name),
                     elapsed_seconds=elapsed,
                 )
         except TimeoutError as exc:
@@ -351,13 +349,14 @@ class NativeTlsProbe(Probe):
         info = _w.parse_server_hello(sh_body)
 
         if info.is_hello_retry:
-            # We do not implement HRR. Surface as a finding rather than
-            # silently producing partial data.
-            return ProbeResult(
+            return self._handle_hello_retry(
                 target=target,
-                status="malformed",
-                error_detail="server sent HelloRetryRequest (not supported)",
-                elapsed_seconds=time.monotonic() - start,
+                sock=sock,
+                budget=budget,
+                start=start,
+                material=material,
+                hrr=info,
+                hrr_msg=sh_raw,
             )
 
         version_str = _format_tls_version(info.selected_version)
@@ -372,21 +371,45 @@ class NativeTlsProbe(Probe):
 
         # Branch on negotiated TLS version.
         if info.selected_version == _w.TLS_1_3:
+            if info.selected_group != _w.GROUP_X25519:
+                # We only sent an X25519 key_share; if the server picked
+                # something else without an HRR, that's a protocol violation.
+                return ProbeResult(
+                    target=target,
+                    status="malformed",
+                    error_detail=(
+                        "server selected unexpected group "
+                        f"0x{info.selected_group or 0:04x} without HRR"
+                    ),
+                    elapsed_seconds=time.monotonic() - start,
+                )
+            if info.server_pub_key is None or len(info.server_pub_key) != 32:
+                return ProbeResult(
+                    target=target,
+                    status="malformed",
+                    error_detail="server X25519 key_share missing or wrong size",
+                    elapsed_seconds=time.monotonic() - start,
+                )
+            shared_secret = material.x25519_priv.exchange(
+                X25519PublicKey.from_public_bytes(info.server_pub_key)
+            )
+            # If sh_reader had leftover data after SH, those bytes belong to
+            # the next records (CCS or encrypted handshake) and are ignored —
+            # they cannot legally be in the same record as SH.
             return self._finish_tls13(
                 target=target,
                 sock=sock,
                 budget=budget,
                 start=start,
-                material=material,
                 info=info,
-                ch_msg=material.handshake_message,
-                sh_msg=sh_raw,
+                shared_secret=shared_secret,
+                transcript_messages=[material.handshake_message, sh_raw],
                 version_str=version_str,
                 cipher_name=cipher_name,
-                # If sh_reader had leftover data after SH, those bytes
-                # belong to the next records (ChangeCipherSpec or
-                # encrypted handshake) and should be ignored — they
-                # cannot legally be in the same record as SH.
+                kex_group_name=_w.GROUP_NAMES.get(
+                    info.selected_group, f"group_0x{info.selected_group:04x}"
+                ),
+                extras={},
             )
         return self._finish_tls12(
             target=target,
@@ -403,7 +426,7 @@ class NativeTlsProbe(Probe):
     # TLS 1.3 path
     # ------------------------------------------------------------------
 
-    def _finish_tls13(
+    def _handle_hello_retry(
         self,
         *,
         target: AuditTarget,
@@ -411,30 +434,188 @@ class NativeTlsProbe(Probe):
         budget: list[int],
         start: float,
         material: _w.ClientHelloMaterial,
+        hrr: _w.ServerHelloInfo,
+        hrr_msg: bytes,
+    ) -> ProbeResult:
+        """Answer a HelloRetryRequest.
+
+        Since late 2026 hybrid-capable servers prefer X25519MLKEM768 and
+        demand it via HRR when the first ClientHello only shared X25519.
+        Two outcomes:
+
+        * liboqs available and the demanded group is X25519MLKEM768: send a
+          second ClientHello carrying a real hybrid share, complete the
+          handshake, read the Certificate. ``extras["handshake_completed"]``
+          is ``"true"``.
+        * otherwise, if the demanded group is a PQ group: the HRR itself is
+          positive evidence that the server negotiates PQ key exchange.
+          Report it as ``status="ok"`` with the demanded group and
+          ``extras["handshake_completed"] = "false"`` so the classifier can
+          score ``hybrid_pq`` and the report can show the evidence basis.
+        * a classical group we did not share: ``malformed`` with detail (the
+          probe never offers a share for it, so there is nothing to learn).
+        """
+        requested = hrr.selected_group
+        if requested is None:
+            return ProbeResult(
+                target=target,
+                status="malformed",
+                error_detail="HelloRetryRequest without key_share group",
+                elapsed_seconds=time.monotonic() - start,
+            )
+        group_name = _w.GROUP_NAMES.get(requested, f"group_0x{requested:04x}")
+        cipher_name = _w.CIPHER_NAMES.get(hrr.cipher_suite, f"cipher_0x{hrr.cipher_suite:04x}")
+        base_extras = {"hrr": "true", "hrr_requested_group": group_name}
+
+        if requested == _w.GROUP_X25519MLKEM768 and _w.HAVE_MLKEM:
+            ch2 = _w.build_client_hello(
+                target.host,
+                random_bytes=material.random_bytes,
+                session_id=material.session_id,
+                x25519_priv=material.x25519_priv,
+                pq_group=_w.GROUP_X25519MLKEM768,
+                cookie=hrr.cookie,
+            )
+            sock.sendall(ch2.record_bytes)
+            # The server may send a cleartext CCS between HRR and SH2
+            # (compatibility mode); skip it.
+            for _ in range(3):
+                rec_type, _ver, payload = _w.read_record(sock, budget, max_total=MAX_RESPONSE_BYTES)
+                if rec_type == _w.RECORD_CHANGE_CIPHER_SPEC:
+                    continue
+                break
+            if rec_type == _w.RECORD_ALERT:
+                return ProbeResult(
+                    target=target,
+                    status="refused",
+                    error_detail="server alert after second ClientHello (X25519MLKEM768)",
+                    elapsed_seconds=time.monotonic() - start,
+                )
+            if rec_type != _w.RECORD_HANDSHAKE:
+                return ProbeResult(
+                    target=target,
+                    status="malformed",
+                    error_detail=f"unexpected record content_type={rec_type} after HRR",
+                    elapsed_seconds=time.monotonic() - start,
+                )
+            reader = _w.HandshakeReader()
+            reader.feed(payload)
+            msgs = reader.messages()
+            if not msgs or msgs[0][0] != _w.HS_SERVER_HELLO:
+                return ProbeResult(
+                    target=target,
+                    status="malformed",
+                    error_detail="missing ServerHello after HRR",
+                    elapsed_seconds=time.monotonic() - start,
+                )
+            _t, sh2_body, sh2_raw = msgs[0]
+            sh2 = _w.parse_server_hello(sh2_body)
+            if sh2.is_hello_retry:
+                return ProbeResult(
+                    target=target,
+                    status="malformed",
+                    error_detail="server sent a second HelloRetryRequest",
+                    elapsed_seconds=time.monotonic() - start,
+                )
+            if sh2.selected_version != _w.TLS_1_3 or sh2.selected_group != requested:
+                return ProbeResult(
+                    target=target,
+                    status="malformed",
+                    error_detail=(
+                        "ServerHello after HRR did not select the demanded group "
+                        f"(got 0x{sh2.selected_group or 0:04x})"
+                    ),
+                    elapsed_seconds=time.monotonic() - start,
+                )
+            if sh2.server_pub_key is None:
+                return ProbeResult(
+                    target=target,
+                    status="malformed",
+                    error_detail="ServerHello after HRR has no key_share",
+                    elapsed_seconds=time.monotonic() - start,
+                )
+            shared_secret = _w.hybrid_shared_secret_x25519mlkem768(ch2, sh2.server_pub_key)
+            if sh2.cipher_suite not in _w.TLS13_CIPHER_PARAMS:
+                return ProbeResult(
+                    target=target,
+                    status="malformed",
+                    error_detail=f"unsupported TLS 1.3 cipher 0x{sh2.cipher_suite:04x}",
+                    elapsed_seconds=time.monotonic() - start,
+                )
+            _algo, hash_name, _kl = _w.TLS13_CIPHER_PARAMS[sh2.cipher_suite]
+            prefix = _w.hrr_transcript_prefix(material.handshake_message, hash_name)
+            return self._finish_tls13(
+                target=target,
+                sock=sock,
+                budget=budget,
+                start=start,
+                info=sh2,
+                shared_secret=shared_secret,
+                transcript_messages=[prefix, hrr_msg, ch2.handshake_message, sh2_raw],
+                version_str="TLSv1.3",
+                cipher_name=_w.CIPHER_NAMES.get(
+                    sh2.cipher_suite, f"cipher_0x{sh2.cipher_suite:04x}"
+                ),
+                kex_group_name=group_name,
+                extras={**base_extras, "handshake_completed": "true"},
+            )
+
+        if requested in _w.PQ_KEX_GROUPS:
+            # Evidence without completion: the server refused our classical
+            # share and demanded a PQ group. That is what "supports hybrid /
+            # PQ key exchange" means on the wire. Recorded as such.
+            detail = (
+                "liboqs-python not installed; install qwashed[vault] to complete the handshake"
+                if not _w.HAVE_MLKEM
+                else f"probe cannot build a key_share for {group_name}"
+            )
+            return ProbeResult(
+                target=target,
+                status="ok",
+                negotiated_protocol_version="TLSv1.3",
+                cipher_suite=cipher_name,
+                key_exchange_group=group_name,
+                aead=True,
+                extras={
+                    **base_extras,
+                    "handshake_completed": "false",
+                    "evidence": "server HelloRetryRequest demanded this group",
+                    "note": detail,
+                },
+                elapsed_seconds=time.monotonic() - start,
+            )
+
+        return ProbeResult(
+            target=target,
+            status="malformed",
+            error_detail=(
+                f"server HelloRetryRequest demanded {group_name}, which the probe does not offer"
+            ),
+            elapsed_seconds=time.monotonic() - start,
+        )
+
+    def _finish_tls13(
+        self,
+        *,
+        target: AuditTarget,
+        sock: socket.socket,
+        budget: list[int],
+        start: float,
         info: _w.ServerHelloInfo,
-        ch_msg: bytes,
-        sh_msg: bytes,
+        shared_secret: bytes,
+        transcript_messages: list[bytes],
         version_str: str,
         cipher_name: str,
+        kex_group_name: str,
+        extras: dict[str, str],
     ) -> ProbeResult:
-        if info.selected_group != _w.GROUP_X25519:
-            # We only sent an X25519 key_share; if the server picked
-            # something else without an HRR, that's a protocol violation.
-            return ProbeResult(
-                target=target,
-                status="malformed",
-                error_detail=(
-                    f"server selected unexpected group 0x{info.selected_group or 0:04x} without HRR"
-                ),
-                elapsed_seconds=time.monotonic() - start,
-            )
-        if info.server_pub_key is None or len(info.server_pub_key) != 32:
-            return ProbeResult(
-                target=target,
-                status="malformed",
-                error_detail="server X25519 key_share missing or wrong size",
-                elapsed_seconds=time.monotonic() - start,
-            )
+        """Decrypt the TLS 1.3 server handshake and read the Certificate.
+
+        ``shared_secret`` is the (EC)DHE or hybrid secret already agreed;
+        ``transcript_messages`` are the handshake messages in transcript
+        order up to and including ServerHello (after an HRR this starts with
+        the synthetic message_hash, RFC 8446 §4.4.1).
+        """
         if info.cipher_suite not in _w.TLS13_CIPHER_PARAMS:
             return ProbeResult(
                 target=target,
@@ -443,13 +624,10 @@ class NativeTlsProbe(Probe):
                 elapsed_seconds=time.monotonic() - start,
             )
 
-        shared_secret = material.x25519_priv.exchange(
-            X25519PublicKey.from_public_bytes(info.server_pub_key)
-        )
         _hash_algo, hash_name, _key_len = _w.TLS13_CIPHER_PARAMS[info.cipher_suite]
         transcript = hashlib.new(hash_name)
-        transcript.update(ch_msg)
-        transcript.update(sh_msg)
+        for msg in transcript_messages:
+            transcript.update(msg)
         transcript_after_sh = transcript.digest()
 
         server_key, server_iv = _w.derive_tls13_server_handshake_keys(
@@ -461,9 +639,6 @@ class NativeTlsProbe(Probe):
         hs_reader = _w.HandshakeReader()
         seq = 0
         sig_algo_name = ""
-        kex_group_name = _w.GROUP_NAMES.get(
-            info.selected_group, f"group_0x{info.selected_group:04x}"
-        )
 
         # Read records until we've seen Certificate or run out of budget.
         # The server may send CCS in cleartext (compatibility) before the
@@ -525,13 +700,10 @@ class NativeTlsProbe(Probe):
                         key_exchange_group=kex_group_name,
                         signature_algorithm=sig_algo_name,
                         public_key_bits=cert_info.public_key_bits,
-                        public_key_algorithm_family=(
-                            cert_info.public_key_algorithm_family
-                        ),
+                        public_key_algorithm_family=(cert_info.public_key_algorithm_family),
                         cert_not_after=cert_info.not_after,
-                        aead=_classify_tls_aead(
-                            version_str=version_str, cipher_name=cipher_name
-                        ),
+                        aead=_classify_tls_aead(version_str=version_str, cipher_name=cipher_name),
+                        extras=extras,
                         elapsed_seconds=time.monotonic() - start,
                     )
             # else: keep reading more records to find Certificate
@@ -594,9 +766,7 @@ class NativeTlsProbe(Probe):
                         public_key_bits=leaf_pk_bits,
                         public_key_algorithm_family=leaf_pk_family,
                         cert_not_after=leaf_not_after,
-                        aead=_classify_tls_aead(
-                            version_str=version_str, cipher_name=cipher_name
-                        ),
+                        aead=_classify_tls_aead(version_str=version_str, cipher_name=cipher_name),
                         elapsed_seconds=time.monotonic() - start,
                     )
             content_type, _ver, payload = _w.read_record(sock, budget, max_total=MAX_RESPONSE_BYTES)
@@ -838,10 +1008,7 @@ class MultiplexProbe(Probe):
             return ProbeResult(
                 target=target,
                 status="malformed",
-                error_detail=(
-                    f"protocol={target.protocol!r} has no registered probe"
-                    f"{hint}"
-                ),
+                error_detail=(f"protocol={target.protocol!r} has no registered probe{hint}"),
             )
         return impl.probe(target)
 

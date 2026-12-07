@@ -1,9 +1,10 @@
 {
   "_meta": {
-    "version": 1,
+    "version": 2,
     "spdx_license": "Apache-2.0",
     "copyright": "2026 Mark Eatherly",
-    "description": "Wire-name -> category lookup for the Qwashed HNDL classifier. Categories are: classical (HNDL-vulnerable), hybrid_pq (classical || PQ co-installed), pq_only (post-quantum primitive only), unknown (treated as worst-case classical for fail-closed scoring). When updating: keep entries lowercase except where the protocol RFC or IANA registry uses a specific case (e.g. cipher suite identifiers are upper snake case). Unknown entries are NOT listed; the classifier treats anything missing from this table as 'unknown'."
+    "description": "Wire-name -> category lookup for the Qwashed HNDL classifier. Categories are: classical (HNDL-vulnerable), hybrid_pq (classical || PQ co-installed), pq_only (post-quantum primitive only), unknown (treated as worst-case classical for fail-closed scoring). When updating: keep entries lowercase except where the protocol RFC or IANA registry uses a specific case (e.g. cipher suite identifiers are upper snake case). Unknown entries are NOT listed; the classifier treats anything missing from this table as 'unknown'.",
+    "note_v2": "2026-12-07: added the X.509 certificate signature-OID friendly names emitted by NativeTlsProbe (cert_sig_algo_friendly_name): sha*WithRSAEncryption, rsassa-pss, ecdsa-with-SHA*, id-ml-dsa-*. The table previously held only TLS SignatureScheme names, so every native-probe result classified 'unknown' (fail-closed _combine) regardless of key exchange."
   },
   "tls_key_exchange_groups": {
     "classical": [
@@ -50,7 +51,15 @@
       "ecdsa_secp384r1_sha384",
       "ecdsa_secp521r1_sha512",
       "ed25519",
-      "ed448"
+      "ed448",
+      "sha1withrsaencryption",
+      "sha256withrsaencryption",
+      "sha384withrsaencryption",
+      "sha512withrsaencryption",
+      "rsassa-pss",
+      "ecdsa-with-sha256",
+      "ecdsa-with-sha384",
+      "ecdsa-with-sha512"
     ],
     "hybrid_pq": [
       "ed25519_mldsa44",
@@ -67,7 +76,10 @@
       "slhdsa_sha2_192s",
       "slhdsa_sha2_256s",
       "falcon_512",
-      "falcon_1024"
+      "falcon_1024",
+      "id-ml-dsa-44",
+      "id-ml-dsa-65",
+      "id-ml-dsa-87"
     ]
   },
   "tls_cipher_suites": {

@@ -11,6 +11,90 @@ Stabilization line for the eventual v0.2.0 release. Tracks the remaining
 v0.2 ROADMAP work items (§3.1 hybrid release signing, §3.3 WG/IPsec,
 §3.7 GPG key, §3.8 benchmarks, §3.9 mesh profile).
 
+## [0.2.0a2] — 2026-12-07
+
+Defect release: the TLS auditor had gone blind on the modern internet.
+Found while preparing a PQC-discovery test range under the Qwashed
+umbrella; recorded before fixing (rigor §1). Evidence, before and after:
+`docs/findings_20261207_hrr_blindspot/`.
+
+### Fixed
+
+#### NativeTlsProbe misparsed HelloRetryRequest (`key_share too short`)
+
+- **Symptom.** `qwashed audit run --probe native` returned
+  `status="malformed", error_detail="key_share too short"` → category
+  `unknown` for example.com, cloudflare.com and www.google.com alike.
+  The stdlib and sslyze probes also returned `unknown`, so in December
+  2026 every modern server scored `unknown`.
+- **Cause.** The first ClientHello advertised `X25519MLKEM768` in
+  `supported_groups` but shared only X25519, on the documented
+  assumption that servers would accept X25519 without a retry. Servers
+  now PREFER the hybrid group and answer with a HelloRetryRequest whose
+  `key_share` is the bare 2-byte group (RFC 8446 §4.2.8);
+  `parse_server_hello` required ≥4 bytes and raised before the HRR
+  branch. No test exercised an HRR.
+- **Fix.** `parse_server_hello` understands the HRR `key_share` form and
+  the `cookie` extension. On an HRR demanding `X25519MLKEM768`,
+  `NativeTlsProbe` sends a second ClientHello (same random, session_id
+  and X25519 key; `key_share` containing ONLY the demanded group, as
+  §4.2.8 requires — OpenSSL rejects anything else; cookie echoed),
+  derives the hybrid secret (ML-KEM-768 ct || X25519, via liboqs), builds
+  the post-HRR transcript (synthetic `message_hash`, §4.4.1) and reads
+  the Certificate as before. `extras` records `hrr`,
+  `hrr_requested_group`, `handshake_completed`. Without liboqs the HRR
+  is reported as `status="ok"` with the demanded group and
+  `handshake_completed="false"` — positive evidence, not a parse error.
+  An HRR demanding a classical group the probe never shares stays
+  `malformed`, now with the group named.
+- Group table extended: `MLKEM512/768/1024` (0x0200–0x0202),
+  `SecP256r1MLKEM768` (0x11EB), `SecP384r1MLKEM1024` (0x11ED);
+  `PQ_KEX_GROUPS` exported.
+- New extra `audit-pq` (= liboqs-python) and `full` now includes it.
+
+#### Classifier did not know the certificate signature names the probe emits
+
+- **Symptom.** Even with a completed hybrid handshake the category stayed
+  `unknown`: `signature='ecdsa-with-SHA256' (unknown)` and `_combine`
+  is fail-closed.
+- **Cause.** `tls_signature_algorithms` held TLS *SignatureScheme* names
+  (`ecdsa_secp256r1_sha256`, …) while `NativeTlsProbe` reports the leaf
+  certificate's signature-OID friendly name (`ecdsa-with-SHA256`,
+  `sha256WithRSAEncryption`, `rsassa-pss`, `id-ml-dsa-65`). The two
+  vocabularies never met, so the default probe had never produced a
+  non-`unknown` TLS 1.3 classification since it landed (2026-05-06).
+- **Fix.** `algorithm_tables.json` v2 adds the OID friendly names
+  (classical and ML-DSA). A test asserts every name in
+  `CERT_SIG_ALGO_NAMES` classifies.
+
+### Added
+
+- `tests/audit/test_native_hrr.py` (16 tests): HRR parsing and cookie,
+  second-ClientHello shape, hybrid-secret layout against a simulated
+  server, post-HRR transcript prefix, probe fallback without liboqs
+  (canned-HRR TCP server), and an end-to-end test against OpenSSL ≥ 3.5
+  `s_server -groups X25519MLKEM768/X25519` (the "/" tuple separator is
+  what makes OpenSSL retry to the hybrid group; skipped when no such
+  binary is found; set `QWASHED_TEST_OPENSSL` to point at one).
+
+### Verified
+
+- Live, 2026-12-07, Mac (liboqs 0.15 / liboqs-python 0.14.1): the three
+  targets above now report `status="ok"`, `key_exchange_group=
+  "X25519MLKEM768"`, `handshake_completed="true"`, category `hybrid_pq`.
+- Suite: 563 passed, 1 skipped on macOS / Python 3.13 (the pre-existing
+  `test_version_matches_pyproject` passes once the package is imported
+  from this checkout; it fails only when another installed copy shadows
+  it).
+
+### Next (not in this release)
+
+- Run the audit against the public ground-truth TLS lab
+  (arXiv:2612.05462; replayed on K11 2026-12-07) as a CI gate — its
+  RT-01 endpoint is exactly the HRR case.
+- Second ClientHello for `SecP256r1MLKEM768` / pure `MLKEM768`
+  (currently reported as evidence only).
+
 ## [0.2.0a1] — 2026-05-06
 
 First v0.2 alpha. Mid-cycle pre-release that bundles every v0.2 ROADMAP

@@ -7,7 +7,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "qwashed"
-version = "0.2.0a1"
+version = "0.2.0a2"
 description = "Free post-quantum hygiene for civil society: HNDL audit + hybrid-PQ vault."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -78,6 +78,13 @@ audit-ssh = [
 audit = [
     "qwashed[audit-deep,audit-ssh]",
 ]
+# `audit-pq` lets NativeTlsProbe COMPLETE an X25519MLKEM768 handshake after a
+# HelloRetryRequest (it needs ML-KEM-768 to build the second key_share).
+# Without it the HRR is still recorded as evidence of hybrid support, but the
+# certificate cannot be read. Same dependency the vault uses.
+audit-pq = [
+    "liboqs-python>=0.14.0",
+]
 
 # `qwashed vault` (Hybrid PQ Vault) extras
 # liboqs-python wraps the upstream liboqs C library (NIST FIPS 203/204).
@@ -95,7 +102,7 @@ report = [
 
 # Convenience: install everything user-facing
 full = [
-    "qwashed[audit,vault,report]",
+    "qwashed[audit,audit-pq,vault,report]",
 ]
 
 # Development and CI

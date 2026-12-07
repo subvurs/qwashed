@@ -21,8 +21,17 @@ Scope
 Not in scope
 ------------
 * PSK / session resumption.
-* HelloRetryRequest (we offer X25519 + secp256r1 + secp384r1 + X25519MLKEM768
-  in supported_groups; modern servers will accept one of those without an HRR).
+* HelloRetryRequest handling (v0.2.0a2+). The first ClientHello carries only
+  an X25519 key_share while advertising X25519MLKEM768 in supported_groups.
+  Since late 2026 most large deployments PREFER the hybrid group and answer
+  with an HRR demanding it (observed Dec 7 2026 on example.com,
+  cloudflare.com, www.google.com). :func:`parse_server_hello` recognises
+  the HRR key_share form (group only, RFC 8446 §4.2.8) and the cookie
+  extension; :func:`build_client_hello` can then emit a second ClientHello
+  carrying a real X25519MLKEM768 share (ML-KEM-768 via liboqs-python when
+  installed) so the negotiated hybrid group is observed directly. Without
+  liboqs the HRR itself is still reported as positive evidence of hybrid
+  support instead of a parse failure.
 * Client certificates, CertificateVerify, Finished, sending alerts.
 * Application data.
 * TLS 1.0 / 1.1 / SSLv3 — explicitly rejected.
@@ -54,9 +63,19 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
 
+try:  # liboqs-python is the vault extra; the audit uses it opportunistically.
+    import oqs as _oqs
+
+    HAVE_MLKEM: bool = "ML-KEM-768" in _oqs.get_enabled_kem_mechanisms()
+except Exception:
+    _oqs = None
+    HAVE_MLKEM = False
+
 __all__ = [
     "CIPHER_NAMES",
     "GROUP_NAMES",
+    "HAVE_MLKEM",
+    "PQ_KEX_GROUPS",
     "TLS13_CIPHER_PARAMS",
     "TLS_1_2",
     "TLS_1_3",
@@ -69,6 +88,8 @@ __all__ = [
     "cert_sig_algo_friendly_name",
     "decrypt_tls13_record",
     "derive_tls13_server_handshake_keys",
+    "hrr_transcript_prefix",
+    "hybrid_shared_secret_x25519mlkem768",
     "parse_certificate_message",
     "parse_server_hello",
     "parse_server_key_exchange_named_curve",
@@ -97,6 +118,7 @@ HS_CERTIFICATE_REQUEST: Final[int] = 13
 HS_SERVER_HELLO_DONE: Final[int] = 14  # TLS 1.2
 HS_CERTIFICATE_VERIFY: Final[int] = 15
 HS_FINISHED: Final[int] = 20
+HS_MESSAGE_HASH: Final[int] = 254  # synthetic transcript message after HRR (RFC 8446 §4.4.1)
 
 # Extension types (IANA TLS-ExtensionType + RFC 8446 §B.3.1)
 EXT_SERVER_NAME: Final[int] = 0
@@ -105,6 +127,7 @@ EXT_SIGNATURE_ALGORITHMS: Final[int] = 13
 EXT_PSK_KEY_EXCHANGE_MODES: Final[int] = 45
 EXT_SUPPORTED_VERSIONS: Final[int] = 43
 EXT_KEY_SHARE: Final[int] = 51
+EXT_COOKIE: Final[int] = 44
 
 # TLS protocol versions
 TLS_1_3: Final[int] = 0x0304
@@ -115,7 +138,12 @@ GROUP_X25519: Final[int] = 0x001D
 GROUP_SECP256R1: Final[int] = 0x0017
 GROUP_SECP384R1: Final[int] = 0x0018
 GROUP_SECP521R1: Final[int] = 0x0019
-GROUP_X25519MLKEM768: Final[int] = 0x11EC  # draft-kwiatkowski-tls-ecdhe-mlkem
+GROUP_X25519MLKEM768: Final[int] = 0x11EC  # draft-ietf-tls-ecdhe-mlkem
+GROUP_SECP256R1MLKEM768: Final[int] = 0x11EB
+GROUP_SECP384R1MLKEM1024: Final[int] = 0x11ED
+GROUP_MLKEM512: Final[int] = 0x0200  # draft-ietf-tls-mlkem (pure ML-KEM)
+GROUP_MLKEM768: Final[int] = 0x0201
+GROUP_MLKEM1024: Final[int] = 0x0202
 
 GROUP_NAMES: Final[dict[int, str]] = {
     GROUP_X25519: "X25519",
@@ -123,7 +151,32 @@ GROUP_NAMES: Final[dict[int, str]] = {
     GROUP_SECP384R1: "secp384r1",
     GROUP_SECP521R1: "secp521r1",
     GROUP_X25519MLKEM768: "X25519MLKEM768",
+    GROUP_SECP256R1MLKEM768: "SecP256r1MLKEM768",
+    GROUP_SECP384R1MLKEM1024: "SecP384r1MLKEM1024",
+    GROUP_MLKEM512: "MLKEM512",
+    GROUP_MLKEM768: "MLKEM768",
+    GROUP_MLKEM1024: "MLKEM1024",
 }
+
+#: Groups whose selection by the server is positive evidence of PQ key exchange.
+PQ_KEX_GROUPS: Final[frozenset[int]] = frozenset(
+    {
+        GROUP_X25519MLKEM768,
+        GROUP_SECP256R1MLKEM768,
+        GROUP_SECP384R1MLKEM1024,
+        GROUP_MLKEM512,
+        GROUP_MLKEM768,
+        GROUP_MLKEM1024,
+    }
+)
+
+#: X25519MLKEM768 share layout (draft-ietf-tls-ecdhe-mlkem §3): client share is
+#: ML-KEM-768 encapsulation key || X25519 public key; server share is
+#: ML-KEM-768 ciphertext || X25519 public key; shared secret is
+#: ML-KEM shared secret || X25519 shared secret.
+MLKEM768_PUBLIC_KEY_LEN: Final[int] = 1184
+MLKEM768_CIPHERTEXT_LEN: Final[int] = 1088
+X25519_KEY_LEN: Final[int] = 32
 
 # Cipher suites
 CIPHER_TLS13_AES_128_GCM_SHA256: Final[int] = 0x1301
@@ -253,9 +306,24 @@ class ClientHelloMaterial:
     record_bytes: bytes
     handshake_message: bytes
     x25519_priv: X25519PrivateKey
+    #: CH1 fields that a post-HRR CH2 MUST repeat (RFC 8446 §4.1.2).
+    random_bytes: bytes = b""
+    session_id: bytes = b""
+    #: Group of the extra (PQ) key_share carried, if any.
+    pq_group: int | None = None
+    #: liboqs KeyEncapsulation holding the ML-KEM secret key for ``pq_group``.
+    mlkem_kem: object | None = None
 
 
-def build_client_hello(server_name: str) -> ClientHelloMaterial:
+def build_client_hello(
+    server_name: str,
+    *,
+    random_bytes: bytes | None = None,
+    session_id: bytes | None = None,
+    x25519_priv: X25519PrivateKey | None = None,
+    pq_group: int | None = None,
+    cookie: bytes | None = None,
+) -> ClientHelloMaterial:
     """Build a TLS 1.3 / 1.2 dual ClientHello with X25519 key_share.
 
     Offers TLS 1.3 (preferred) and TLS 1.2 (fallback); a small set of
@@ -269,14 +337,45 @@ def build_client_hello(server_name: str) -> ClientHelloMaterial:
     server_name:
         Hostname for SNI. Must be an ASCII label (RFC 6066). IP literals
         cause Qwashed to omit SNI rather than send a non-conforming label.
+    random_bytes, session_id, x25519_priv:
+        Supplied when building the second ClientHello after a
+        HelloRetryRequest; RFC 8446 §4.1.2 requires CH2 to repeat them.
+        Fresh values are generated when omitted.
+    pq_group:
+        If ``GROUP_X25519MLKEM768`` and liboqs is available, an
+        X25519MLKEM768 key_share (ML-KEM-768 encapsulation key || X25519
+        public key) is the ONLY key_share entry, as RFC 8446 §4.2.8
+        requires for a post-HRR ClientHello. Any other value raises
+        :class:`TlsWireError`.
+    cookie:
+        Cookie from an HRR, echoed verbatim (RFC 8446 §4.2.2).
     """
-    x25519_priv = X25519PrivateKey.generate()
+    x25519_priv = x25519_priv or X25519PrivateKey.generate()
     x25519_pub_bytes = x25519_priv.public_key().public_bytes_raw()
 
-    random_bytes = secrets.token_bytes(32)
+    random_bytes = random_bytes if random_bytes is not None else secrets.token_bytes(32)
     # TLS 1.3 "compatibility mode": send a fresh 32-byte legacy_session_id
     # so middleboxes that remember TLS 1.2-shaped flows do not panic.
-    session_id = secrets.token_bytes(32)
+    session_id = session_id if session_id is not None else secrets.token_bytes(32)
+
+    mlkem_kem: object | None = None
+    pq_share: bytes | None = None
+    if pq_group is not None:
+        if pq_group != GROUP_X25519MLKEM768:
+            raise TlsWireError(
+                f"cannot build key_share for group 0x{pq_group:04x}", status="malformed"
+            )
+        if not HAVE_MLKEM:
+            raise TlsWireError(
+                "X25519MLKEM768 key_share requires liboqs-python (qwashed[vault])",
+                status="malformed",
+            )
+        kem = _oqs.KeyEncapsulation("ML-KEM-768")
+        mlkem_pub = kem.generate_keypair()
+        if len(mlkem_pub) != MLKEM768_PUBLIC_KEY_LEN:  # pragma: no cover - library contract
+            raise TlsWireError("ML-KEM-768 public key has unexpected length", status="malformed")
+        mlkem_kem = kem
+        pq_share = mlkem_pub + x25519_pub_bytes
 
     cipher_suites = b"".join(
         _u16(c)
@@ -318,10 +417,21 @@ def build_client_hello(server_name: str) -> ClientHelloMaterial:
     sa = _vec16(b"".join(_u16(a) for a in SIG_ALGOS_OFFERED))
     extensions.append(_u16(EXT_SIGNATURE_ALGORITHMS) + _vec16(sa))
 
-    # key_share: single X25519 entry
-    ks_entry = _u16(GROUP_X25519) + _vec16(x25519_pub_bytes)
-    ks = _vec16(ks_entry)
-    extensions.append(_u16(EXT_KEY_SHARE) + _vec16(ks))
+    # key_share. After an HRR the list MUST contain only the demanded group
+    # (RFC 8446 §4.2.8: "replace the original key_share extension with one
+    # containing only a new KeyShareEntry for the group indicated in the
+    # selected_group field"). OpenSSL enforces this with an illegal_parameter
+    # alert; large CDNs were observed to tolerate an extra X25519 entry, which
+    # is why the Dec 7 2026 live runs passed before the s_server test did.
+    if pq_share is not None:
+        ks_entries = _u16(GROUP_X25519MLKEM768) + _vec16(pq_share)
+    else:
+        ks_entries = _u16(GROUP_X25519) + _vec16(x25519_pub_bytes)
+    extensions.append(_u16(EXT_KEY_SHARE) + _vec16(_vec16(ks_entries)))
+
+    # cookie: echoed from an HRR (RFC 8446 §4.2.2); never sent unsolicited.
+    if cookie is not None:
+        extensions.append(_u16(EXT_COOKIE) + _vec16(_vec16(cookie)))
 
     # psk_key_exchange_modes: psk_dhe_ke (TLS 1.3 strongly recommends sending)
     pkm = _vec8(_u8(1))
@@ -346,6 +456,10 @@ def build_client_hello(server_name: str) -> ClientHelloMaterial:
         record_bytes=record,
         handshake_message=hs_msg,
         x25519_priv=x25519_priv,
+        random_bytes=random_bytes,
+        session_id=session_id,
+        pq_group=pq_group,
+        mlkem_kem=mlkem_kem,
     )
 
 
@@ -431,6 +545,8 @@ class ServerHelloInfo:
     selected_group: int | None
     server_pub_key: bytes | None
     is_hello_retry: bool
+    #: HRR cookie to echo in the second ClientHello (RFC 8446 §4.2.2).
+    cookie: bytes | None = None
 
 
 def parse_server_hello(body: bytes) -> ServerHelloInfo:
@@ -458,6 +574,7 @@ def parse_server_hello(body: bytes) -> ServerHelloInfo:
     selected_group: int | None = None
     server_pub_key: bytes | None = None
     is_hello_retry = random_bytes == HRR_RANDOM
+    cookie: bytes | None = None
 
     if cur >= len(body):
         # Pre-TLS-1.3 servers may omit the extensions field entirely.
@@ -494,6 +611,13 @@ def parse_server_hello(body: bytes) -> ServerHelloInfo:
                 raise TlsWireError("supported_versions wrong length", status="malformed")
             selected_version = struct.unpack(">H", ext_data)[0]
         elif ext_type == EXT_KEY_SHARE:
+            if is_hello_retry:
+                # HelloRetryRequest form: KeyShareHelloRetryRequest carries
+                # only the NamedGroup the server wants (RFC 8446 §4.2.8).
+                if len(ext_data) != 2:
+                    raise TlsWireError("HRR key_share must be exactly 2 bytes", status="malformed")
+                selected_group = struct.unpack(">H", ext_data)[0]
+                continue
             if len(ext_data) < 4:
                 raise TlsWireError("key_share too short", status="malformed")
             selected_group = struct.unpack(">H", ext_data[:2])[0]
@@ -501,6 +625,13 @@ def parse_server_hello(body: bytes) -> ServerHelloInfo:
             if 4 + kl > len(ext_data):
                 raise TlsWireError("key_share entry overflow", status="malformed")
             server_pub_key = ext_data[4 : 4 + kl]
+        elif ext_type == EXT_COOKIE:
+            if len(ext_data) < 2:
+                raise TlsWireError("cookie too short", status="malformed")
+            cl = struct.unpack(">H", ext_data[:2])[0]
+            if 2 + cl != len(ext_data):
+                raise TlsWireError("cookie length mismatch", status="malformed")
+            cookie = ext_data[2 : 2 + cl]
 
     return ServerHelloInfo(
         legacy_version=legacy_version,
@@ -510,6 +641,7 @@ def parse_server_hello(body: bytes) -> ServerHelloInfo:
         selected_group=selected_group,
         server_pub_key=server_pub_key,
         is_hello_retry=is_hello_retry,
+        cookie=cookie,
     )
 
 
@@ -553,6 +685,42 @@ class HandshakeReader:
 # ---------------------------------------------------------------------------
 # TLS 1.3 key schedule
 # ---------------------------------------------------------------------------
+
+
+def hybrid_shared_secret_x25519mlkem768(
+    material: ClientHelloMaterial, server_share: bytes
+) -> bytes:
+    """Derive the X25519MLKEM768 shared secret from the server's key_share.
+
+    ``server_share`` is ML-KEM-768 ciphertext (1088 B) || X25519 public key
+    (32 B); the result is ML-KEM shared secret (32 B) || X25519 shared
+    secret (32 B) (draft-ietf-tls-ecdhe-mlkem §3.2).
+    """
+    if material.mlkem_kem is None or material.pq_group != GROUP_X25519MLKEM768:
+        raise TlsWireError("no X25519MLKEM768 key material in ClientHello", status="malformed")
+    if len(server_share) != MLKEM768_CIPHERTEXT_LEN + X25519_KEY_LEN:
+        raise TlsWireError(
+            f"X25519MLKEM768 server share has length {len(server_share)}, "
+            f"expected {MLKEM768_CIPHERTEXT_LEN + X25519_KEY_LEN}",
+            status="malformed",
+        )
+    ct = server_share[:MLKEM768_CIPHERTEXT_LEN]
+    x25519_pub = server_share[MLKEM768_CIPHERTEXT_LEN:]
+    mlkem_ss = material.mlkem_kem.decap_secret(ct)  # type: ignore[attr-defined]
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
+
+    x25519_ss = material.x25519_priv.exchange(X25519PublicKey.from_public_bytes(x25519_pub))
+    return bytes(mlkem_ss) + x25519_ss
+
+
+def hrr_transcript_prefix(ch1_handshake_message: bytes, hash_name: str) -> bytes:
+    """Synthetic ``message_hash`` message that replaces ClientHello1 in the
+    transcript after a HelloRetryRequest (RFC 8446 §4.4.1).
+
+    The transcript then continues HRR || ClientHello2 || ServerHello || ...
+    """
+    digest = hashlib.new(hash_name, ch1_handshake_message).digest()
+    return _u8(HS_MESSAGE_HASH) + _vec24(digest)
 
 
 def _hkdf_extract(salt: bytes, ikm: bytes, hash_name: str) -> bytes:
@@ -711,7 +879,11 @@ def _classify_x509_public_key(
         ed448,
         ed25519,
         rsa,
+    )
+    from cryptography.hazmat.primitives.asymmetric import (
         x448 as _x448,
+    )
+    from cryptography.hazmat.primitives.asymmetric import (
         x25519 as _x25519,
     )
 

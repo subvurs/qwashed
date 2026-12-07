@@ -1,0 +1,13 @@
+targets:
+  - host: cloudflare.com
+    port: 443
+    protocol: tls
+    label: cloudflare (hybrid-capable, HRR-prone)
+  - host: www.google.com
+    port: 443
+    protocol: tls
+    label: google (hybrid-capable)
+  - host: example.com
+    port: 443
+    protocol: tls
+    label: example (classical only)

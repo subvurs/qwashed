@@ -283,14 +283,21 @@ class TestNativeTlsProbe:
         assert result.status == "ok", result.error_detail
         assert result.negotiated_protocol_version in {"TLSv1.2", "TLSv1.3"}
         assert result.cipher_suite  # IANA name, non-empty
-        assert result.signature_algorithm  # leaf cert signed sha256WithRSA
         if result.negotiated_protocol_version == "TLSv1.3":
             assert result.key_exchange_group in {"X25519", "X25519MLKEM768"}
-            if result.key_exchange_group == "X25519MLKEM768":
-                assert result.extras.get("hrr") == "true"
-                assert result.extras.get("handshake_completed") == "true"
+        if result.key_exchange_group == "X25519MLKEM768":
+            assert result.extras.get("hrr") == "true"
+            if result.extras.get("handshake_completed") == "true":
+                # liboqs present: hybrid handshake completed, Certificate read.
+                assert result.signature_algorithm
             else:
-                assert "hrr" not in result.extras
+                # Core-only install (no liboqs): the HRR is reported as
+                # evidence of hybrid support; no Certificate is available.
+                assert result.signature_algorithm == ""
+                assert "liboqs" in result.extras.get("note", "")
+        else:
+            assert "hrr" not in result.extras
+            assert result.signature_algorithm  # leaf cert signed sha256WithRSA
         assert result.elapsed_seconds >= 0.0
         assert result.error_detail == ""
 

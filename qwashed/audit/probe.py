@@ -243,13 +243,24 @@ class NativeTlsProbe(Probe):
       ``malformed`` per :class:`~qwashed.audit._tls_wire.TlsWireError`.
     """
 
-    def __init__(self, *, timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS) -> None:
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        capability_probe: bool = True,
+    ) -> None:
         if timeout_seconds <= 0:
             raise ConfigurationError(
                 f"timeout_seconds must be > 0, got {timeout_seconds}",
                 error_code="audit.probe.bad_timeout",
             )
         self._timeout = timeout_seconds
+        #: After a classical negotiation, open one more connection offering
+        #: ONLY ML-KEM groups to learn whether the server *can* do PQ key
+        #: exchange even though it did not prefer it. Recorded in
+        #: ``extras["pq_capable"]`` ("true" / "false" / "unknown") and
+        #: ``extras["pq_capable_group"]``.
+        self._capability_probe = capability_probe
 
     def probe(self, target: AuditTarget) -> ProbeResult:
         if target.protocol != "tls":
@@ -269,7 +280,8 @@ class NativeTlsProbe(Probe):
                 (target.host, target.port), timeout=self._timeout
             ) as sock:
                 sock.settimeout(self._timeout)
-                return self._handshake(target, sock, start)
+                result = self._handshake(target, sock, start)
+            return self._with_hybrid_capability(target, result)
         except TimeoutError as exc:
             return ProbeResult(
                 target=target,
@@ -310,7 +322,12 @@ class NativeTlsProbe(Probe):
         sock: socket.socket,
         start: float,
     ) -> ProbeResult:
-        material = _w.build_client_hello(target.host)
+        # Browser-like first ClientHello: share X25519MLKEM768 AND X25519 when
+        # ML-KEM is available (what Chrome/Firefox send), so a hybrid-capable
+        # server negotiates the hybrid directly and no HelloRetryRequest is
+        # needed. Without liboqs we share X25519 only and rely on the HRR path.
+        pq_first = _w.GROUP_X25519MLKEM768 if _w.kem_available("ML-KEM-768") else None
+        material = _w.build_client_hello(target.host, pq_group=pq_first)
         sock.sendall(material.record_bytes)
 
         budget: list[int] = [0]
@@ -371,9 +388,32 @@ class NativeTlsProbe(Probe):
 
         # Branch on negotiated TLS version.
         if info.selected_version == _w.TLS_1_3:
-            if info.selected_group != _w.GROUP_X25519:
-                # We only sent an X25519 key_share; if the server picked
-                # something else without an HRR, that's a protocol violation.
+            extras: dict[str, str] = {}
+            if info.selected_group == _w.GROUP_X25519:
+                if info.server_pub_key is None or len(info.server_pub_key) != 32:
+                    return ProbeResult(
+                        target=target,
+                        status="malformed",
+                        error_detail="server X25519 key_share missing or wrong size",
+                        elapsed_seconds=time.monotonic() - start,
+                    )
+                shared_secret = material.x25519_priv.exchange(
+                    X25519PublicKey.from_public_bytes(info.server_pub_key)
+                )
+            elif material.pq_group is not None and info.selected_group == material.pq_group:
+                # Server took our hybrid share directly (browser-like outcome).
+                if info.server_pub_key is None:
+                    return ProbeResult(
+                        target=target,
+                        status="malformed",
+                        error_detail="server hybrid key_share missing",
+                        elapsed_seconds=time.monotonic() - start,
+                    )
+                shared_secret = _w.hybrid_shared_secret(material, info.server_pub_key)
+                extras = {"handshake_completed": "true", "client_hello": "browser-like"}
+            else:
+                # The server picked a group we did not share without an HRR:
+                # a protocol violation.
                 return ProbeResult(
                     target=target,
                     status="malformed",
@@ -383,16 +423,6 @@ class NativeTlsProbe(Probe):
                     ),
                     elapsed_seconds=time.monotonic() - start,
                 )
-            if info.server_pub_key is None or len(info.server_pub_key) != 32:
-                return ProbeResult(
-                    target=target,
-                    status="malformed",
-                    error_detail="server X25519 key_share missing or wrong size",
-                    elapsed_seconds=time.monotonic() - start,
-                )
-            shared_secret = material.x25519_priv.exchange(
-                X25519PublicKey.from_public_bytes(info.server_pub_key)
-            )
             # If sh_reader had leftover data after SH, those bytes belong to
             # the next records (CCS or encrypted handshake) and are ignored —
             # they cannot legally be in the same record as SH.
@@ -409,7 +439,7 @@ class NativeTlsProbe(Probe):
                 kex_group_name=_w.GROUP_NAMES.get(
                     info.selected_group, f"group_0x{info.selected_group:04x}"
                 ),
-                extras={},
+                extras=extras,
             )
         return self._finish_tls12(
             target=target,
@@ -421,6 +451,84 @@ class NativeTlsProbe(Probe):
             version_str=version_str,
             cipher_name=cipher_name,
         )
+
+    # ------------------------------------------------------------------
+    # Hybrid capability probe (second connection)
+    # ------------------------------------------------------------------
+
+    def _with_hybrid_capability(self, target: AuditTarget, result: ProbeResult) -> ProbeResult:
+        """Attach ``extras["pq_capable"]`` / ``["pq_capable_group"]`` to a
+        successful TLS 1.3 result.
+
+        A server that prefers classical when offered both shares still
+        counts as *capable* of post-quantum key exchange if it accepts a
+        ClientHello offering only ML-KEM groups. The lab's
+        ``hybrid_supported`` question (arXiv:2612.05462) is this capability
+        for X25519MLKEM768, as opposed to the browser-like outcome recorded
+        in ``key_exchange_group``. One extra TCP connection; never changes
+        ``status`` or the classifier's category.
+        """
+        if (
+            not self._capability_probe
+            or result.status != "ok"
+            or result.negotiated_protocol_version != "TLSv1.3"
+        ):
+            return result
+        extras = dict(result.extras)
+        pq_names = {spec.name for spec in _w.KEM_GROUP_SPECS.values()}
+        if result.key_exchange_group in pq_names:
+            extras["pq_capable"] = "true"
+            extras["pq_capable_group"] = result.key_exchange_group
+            return result.model_copy(update={"extras": extras})
+        if not _w.kem_available("ML-KEM-768"):
+            extras["pq_capable"] = "unknown"
+            extras["pq_capable_note"] = "liboqs-python not available for a PQ-only probe"
+            return result.model_copy(update={"extras": extras})
+        verdict, group = self._pq_only_handshake_accepted(target)
+        extras["pq_capable"] = verdict
+        if group:
+            extras["pq_capable_group"] = group
+        return result.model_copy(update={"extras": extras})
+
+    def _pq_only_handshake_accepted(self, target: AuditTarget) -> tuple[str, str]:
+        """Offer ONLY ML-KEM groups (shares for X25519MLKEM768, MLKEM768 and
+        SecP256r1MLKEM768; all six advertised). Returns ``("true", group)``
+        if the server selects or HRR-demands a PQ group, ``("false", "")``
+        if it refuses, ``("unknown", "")`` on network or framing errors."""
+        try:
+            with socket.create_connection(
+                (target.host, target.port), timeout=self._timeout
+            ) as sock:
+                sock.settimeout(self._timeout)
+                material = _w.build_client_hello(
+                    target.host,
+                    pq_group=_w.GROUP_X25519MLKEM768,
+                    pq_only=True,
+                    extra_pq_groups=(_w.GROUP_MLKEM768, _w.GROUP_SECP256R1MLKEM768),
+                )
+                sock.sendall(material.record_bytes)
+                budget: list[int] = [0]
+                rec_type, _ver, payload = _w.read_record(sock, budget, max_total=MAX_RESPONSE_BYTES)
+                if rec_type == _w.RECORD_ALERT:
+                    return "false", ""
+                if rec_type != _w.RECORD_HANDSHAKE:
+                    return "unknown", ""
+                reader = _w.HandshakeReader()
+                reader.feed(payload)
+                msgs = reader.messages()
+                if not msgs or msgs[0][0] != _w.HS_SERVER_HELLO:
+                    return "unknown", ""
+                info = _w.parse_server_hello(msgs[0][1])
+                group = info.selected_group
+                if info.selected_version == _w.TLS_1_3 and group in _w.KEM_GROUP_SPECS:
+                    # Direct selection, or an HRR demanding another PQ group:
+                    # either way the server negotiates PQ key exchange.
+                    return "true", _w.KEM_GROUP_SPECS[group].name
+                return "false", ""
+        except (OSError, _w.TlsWireError, ConnectionError):
+            return "unknown", ""
+        except Exception:
+            return "unknown", ""
 
     # ------------------------------------------------------------------
     # TLS 1.3 path
@@ -443,8 +551,10 @@ class NativeTlsProbe(Probe):
         demand it via HRR when the first ClientHello only shared X25519.
         Two outcomes:
 
-        * liboqs available and the demanded group is X25519MLKEM768: send a
-          second ClientHello carrying a real hybrid share, complete the
+        * liboqs available and the demanded group is one of
+          :data:`~qwashed.audit._tls_wire.KEM_GROUP_SPECS` (X25519MLKEM768,
+          SecP256r1MLKEM768, SecP384r1MLKEM1024, MLKEM512/768/1024): send a
+          second ClientHello carrying ONLY that share, complete the
           handshake, read the Certificate. ``extras["handshake_completed"]``
           is ``"true"``.
         * otherwise, if the demanded group is a PQ group: the HRR itself is
@@ -452,8 +562,10 @@ class NativeTlsProbe(Probe):
           Report it as ``status="ok"`` with the demanded group and
           ``extras["handshake_completed"] = "false"`` so the classifier can
           score ``hybrid_pq`` and the report can show the evidence basis.
-        * a classical group we did not share: ``malformed`` with detail (the
-          probe never offers a share for it, so there is nothing to learn).
+        * secp256r1 / secp384r1: send a second ClientHello with a classical
+          ECDHE share for it and complete the handshake (lab RT-02 "retry to
+          classical"); the PQ capability probe then still runs.
+        * any other group: ``malformed`` with the group named.
         """
         requested = hrr.selected_group
         if requested is None:
@@ -467,14 +579,18 @@ class NativeTlsProbe(Probe):
         cipher_name = _w.CIPHER_NAMES.get(hrr.cipher_suite, f"cipher_0x{hrr.cipher_suite:04x}")
         base_extras = {"hrr": "true", "hrr_requested_group": group_name}
 
-        if requested == _w.GROUP_X25519MLKEM768 and _w.HAVE_MLKEM:
+        spec = _w.KEM_GROUP_SPECS.get(requested)
+        is_ec = requested in (_w.GROUP_SECP256R1, _w.GROUP_SECP384R1)
+        if (spec is not None and _w.kem_available(spec.kem_alg)) or is_ec:
             ch2 = _w.build_client_hello(
                 target.host,
                 random_bytes=material.random_bytes,
                 session_id=material.session_id,
                 x25519_priv=material.x25519_priv,
-                pq_group=_w.GROUP_X25519MLKEM768,
+                pq_group=requested if spec is not None else None,
+                ec_group=requested if is_ec else None,
                 cookie=hrr.cookie,
+                with_x25519_share=False,
             )
             sock.sendall(ch2.record_bytes)
             # The server may send a cleartext CCS between HRR and SH2
@@ -534,7 +650,11 @@ class NativeTlsProbe(Probe):
                     error_detail="ServerHello after HRR has no key_share",
                     elapsed_seconds=time.monotonic() - start,
                 )
-            shared_secret = _w.hybrid_shared_secret_x25519mlkem768(ch2, sh2.server_pub_key)
+            shared_secret = (
+                _w.ecdh_shared_secret(ch2, requested, sh2.server_pub_key)
+                if is_ec
+                else _w.hybrid_shared_secret(ch2, sh2.server_pub_key)
+            )
             if sh2.cipher_suite not in _w.TLS13_CIPHER_PARAMS:
                 return ProbeResult(
                     target=target,
@@ -565,8 +685,9 @@ class NativeTlsProbe(Probe):
             # share and demanded a PQ group. That is what "supports hybrid /
             # PQ key exchange" means on the wire. Recorded as such.
             detail = (
-                "liboqs-python not installed; install qwashed[vault] to complete the handshake"
-                if not _w.HAVE_MLKEM
+                f"liboqs-python with {spec.kem_alg} not available; install qwashed[audit-pq] "
+                "to complete the handshake"
+                if spec is not None
                 else f"probe cannot build a key_share for {group_name}"
             )
             return ProbeResult(

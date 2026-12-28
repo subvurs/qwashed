@@ -7,6 +7,8 @@
 #   - lint:        ruff check + ruff format --check
 #   - typecheck:   mypy --strict on qwashed/
 #   - test:        pytest across (3.11, 3.12, 3.13) x (ubuntu-latest, macos-latest)
+#   - pq-conformance: lab endpoint shapes on an OpenSSL 3.6 s_server (gate for the
+#                    native probe's PQ key-exchange handling)
 #   - test-no-net: pytest with network disabled to enforce no-telemetry policy
 #
 # macos-latest is the Apple Silicon (arm64) runner. GitHub retired the
@@ -145,6 +147,83 @@ jobs:
           name: coverage-${{ matrix.os }}-py${{ matrix.python }}
           path: .coverage
           if-no-files-found: ignore
+
+  pq-conformance:
+    name: PQ key-exchange conformance (OpenSSL 3.6 lab shapes)
+    runs-on: ubuntu-latest
+    needs: test
+    env:
+      OPENSSL_VERSION: "3.6.2"
+      OPENSSL_PREFIX: /opt/openssl-pq
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Cache OpenSSL build
+        id: openssl-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/openssl-pq
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ runner.os }}-v1
+
+      - name: Build OpenSSL ${{ env.OPENSSL_VERSION }} (X25519MLKEM768, SecP256r1MLKEM768, MLKEM*)
+        if: steps.openssl-cache.outputs.cache-hit != 'true'
+        run: |
+          # ubuntu-latest ships OpenSSL 3.0 (no ML-KEM groups). The lab shapes
+          # in tests/audit/test_pq_conformance.py need the 3.5+ group syntax
+          # ("A/B" preference tuples) and the ML-KEM code points.
+          curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" -o /tmp/openssl.tar.gz
+          tar -xzf /tmp/openssl.tar.gz -C /tmp
+          cd "/tmp/openssl-${OPENSSL_VERSION}"
+          ./Configure --prefix="${OPENSSL_PREFIX}" --openssldir="${OPENSSL_PREFIX}/ssl" no-tests no-docs
+          make -j"$(nproc)"
+          make install_sw
+          "${OPENSSL_PREFIX}/bin/openssl" list -tls-groups | tr ':' '\n' | grep -i mlkem
+
+      - name: System deps (liboqs from source)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libssl-dev git
+          git clone --depth 1 --branch 0.14.0 https://github.com/open-quantum-safe/liboqs.git /tmp/liboqs
+          cmake -GNinja -S /tmp/liboqs -B /tmp/liboqs/build \
+            -DBUILD_SHARED_LIBS=ON -DOQS_BUILD_ONLY_LIB=ON \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local
+          cmake --build /tmp/liboqs/build --parallel
+          sudo cmake --install /tmp/liboqs/build
+          sudo ldconfig
+          echo "OQS_INSTALL_PATH=/usr/local" >> "$GITHUB_ENV"
+
+      - name: Install Qwashed with the PQ audit extra
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,audit-pq]"
+
+      - name: Conformance matrix (lab endpoint shapes) + HRR suite
+        env:
+          QWASHED_TEST_OPENSSL: /opt/openssl-pq/bin/openssl
+          QWASHED_CONFORMANCE_OUT: pq_conformance_result.json
+          LD_LIBRARY_PATH: /opt/openssl-pq/lib64:/opt/openssl-pq/lib
+        run: |
+          pytest -ra tests/audit/test_pq_conformance.py tests/audit/test_native_hrr.py
+          # Every lab shape must have run (no silent skips).
+          python - <<'PY'
+          import json, sys
+          d = json.load(open("pq_conformance_result.json"))
+          ids = [e["lab_endpoint"] for e in d["endpoints"]]
+          print("endpoints exercised:", ids)
+          assert len(ids) >= 9, "conformance matrix did not run (OpenSSL without ML-KEM?)"
+          PY
+
+      - name: Upload conformance artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pq-conformance-result
+          path: pq_conformance_result.json
 
   test-no-net:
     name: No-network test (telemetry policy enforcement)

@@ -11,6 +11,79 @@ Stabilization line for the eventual v0.2.0 release. Tracks the remaining
 v0.2 ROADMAP work items (§3.1 hybrid release signing, §3.3 WG/IPsec,
 §3.7 GPG key, §3.8 benchmarks, §3.9 mesh profile).
 
+## [0.2.0a3] — 2026-12-27 (unreleased; held with 0.2.0a2 until the v0.2 line is complete)
+
+Completes the post-quantum key-exchange work begun in 0.2.0a2 and adds the
+public-lab conformance gate.
+
+### Changed
+
+- **Browser-like first ClientHello.** When ML-KEM is available the native
+  probe now shares X25519MLKEM768 *and* X25519 in the first ClientHello
+  (what Chrome/Firefox send). A hybrid-capable server negotiates the
+  hybrid directly, a classical server picks X25519, and no
+  HelloRetryRequest is needed in either case. The HRR path remains for
+  servers that demand another group and for core-only installs.
+  `extras["client_hello"] = "browser-like"` marks the direct case.
+- All six ML-KEM groups are advertised in `supported_groups`
+  (X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, MLKEM512/768/1024)
+  so a server that prefers any of them can retry to it.
+
+### Added
+
+- **Second ClientHello for every ML-KEM group** (`KEM_GROUP_SPECS`): share
+  layouts per draft-ietf-tls-ecdhe-mlkem-05 §3 (ML-KEM first for
+  X25519MLKEM768; ECDH point first for the NIST-curve hybrids) and
+  draft-ietf-tls-mlkem-11 §3 (pure ML-KEM: encapsulation key / ciphertext
+  only). `hybrid_shared_secret()` derives the TLS secret for any of them;
+  `kem_available()` gates each on the liboqs mechanism. Verified against
+  OpenSSL 3.6.2 `s_server -groups <G>/X25519` for all five non-X25519
+  groups.
+- **Second ClientHello for secp256r1 / secp384r1** (`ec_group=`): a server
+  that retries to a classical NIST curve (lab RT-02) now completes instead
+  of failing as `malformed`.
+- **PQ capability probe.** After a classical TLS 1.3 negotiation the probe
+  opens one more connection offering ONLY ML-KEM groups (shares for
+  X25519MLKEM768, MLKEM768, SecP256r1MLKEM768; all six advertised) and
+  records `extras["pq_capable"]` ("true"/"false"/"unknown") and
+  `extras["pq_capable_group"]`. This answers the lab's `hybrid_supported`
+  question for servers that *can* do PQ but prefer classical when offered
+  both — a case the browser-like outcome alone under-reports. Does not
+  change `status` or the category. `NativeTlsProbe(capability_probe=False)`
+  disables it.
+- **Conformance matrix** `tests/audit/test_pq_conformance.py`: the public
+  lab's endpoint shapes (arXiv:2612.05462 — KX-01…05, KX-03a, RT-01, RT-02,
+  PV-01) as OpenSSL `s_server` group lists, with the auditor's expected
+  key-exchange group, category, and lab-question answers
+  (`hybrid_supported`, `pq_supported`, `browser_like_outcome`,
+  `classical_forced_by_hrr`, `tls12_handshake_succeeds`). Writes
+  `pq_conformance_result.json`. All nine shapes pass locally on OpenSSL
+  3.6.2 + liboqs 0.15.
+- **CI job `pq-conformance`**: builds OpenSSL 3.6.2 from source (cached),
+  installs liboqs, runs the matrix and the HRR suite, asserts all shapes
+  executed, uploads the JSON. This is the gate the Dec 2026 archive review
+  asked for.
+- New extra `audit-pq` is now what the conformance job installs.
+
+### OpenSSL group-list semantics learned the hard way (recorded for the matrix)
+
+- `"A:B"` is one preference tuple: the server follows the CLIENT's order
+  among groups the client shared. `"A/B"` makes A its own tuple: the
+  server takes A if the client shared it, else sends an HRR for A. The
+  lab's KX-03 ("classical tuple first") is `X25519/X25519MLKEM768:…`;
+  `X25519:X25519MLKEM768` (KX-03a) negotiates the hybrid with a browser-like
+  client.
+- A post-HRR ClientHello MUST carry only the demanded group's key_share
+  (RFC 8446 §4.2.8); OpenSSL enforces it, large CDNs do not.
+
+### Known limitations
+
+- Capability probe uses one extra connection per classical target; disable
+  with `capability_probe=False` for rate-sensitive hosts.
+- A server that retries to a group outside `KEM_GROUP_SPECS` and the two
+  NIST curves (e.g. secp521r1, FFDHE) is still reported `malformed`, with
+  the group named.
+
 ## [0.2.0a2] — 2026-12-07
 
 Defect release: the TLS auditor had gone blind on the modern internet.

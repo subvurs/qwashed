@@ -110,13 +110,16 @@ Wheels are published for macOS arm64 and Linux x86_64. On other platforms you
 may need to install liboqs first (`brew install liboqs` on macOS, package manager
 or build from source elsewhere).
 
-> **TLS audit and hybrid key exchange (v0.2.0a2).** Most large sites now
-> prefer the post-quantum hybrid group `X25519MLKEM768` and answer a
-> classical-only ClientHello with a HelloRetryRequest. `qwashed audit` handles
-> that retry; with the `audit-pq` extra (liboqs) it completes the hybrid
-> handshake and reads the certificate, without it the retry is still recorded
-> as evidence that the server supports hybrid key exchange
-> (`extras.handshake_completed = "false"`).
+> **TLS audit and post-quantum key exchange (v0.2.0a2/a3).** With the
+> `audit-pq` extra (liboqs) `qwashed audit` sends a browser-like ClientHello
+> (X25519MLKEM768 + X25519 shares), completes hybrid or pure ML-KEM
+> handshakes for all six ML-KEM groups, answers HelloRetryRequests, and runs
+> a second PQ-only connection to report whether a classical-preferring server
+> *can* do post-quantum key exchange (`extras.pq_capable`). Without the
+> extra, a server's retry to a PQ group is still recorded as evidence
+> (`extras.handshake_completed = "false"`). The native probe is checked in CI
+> against the endpoint shapes of the public ground-truth TLS lab
+> (arXiv:2612.05462).
 
 Verify a downloaded release before installing from a third-party mirror —
 see [`docs/VERIFY_RELEASE.md`](./docs/VERIFY_RELEASE.md).

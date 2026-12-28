@@ -192,7 +192,9 @@ class TestSecondClientHello:
 
     def test_unknown_pq_group_rejected(self) -> None:
         with pytest.raises(w.TlsWireError, match="cannot build key_share"):
-            w.build_client_hello("example.test", pq_group=w.GROUP_MLKEM768)
+            w.build_client_hello("example.test", pq_group=0x1234)
+        with pytest.raises(w.TlsWireError, match="pq_only requires pq_group"):
+            w.build_client_hello("example.test", pq_only=True)
 
     @needs_mlkem
     def test_ch2_repeats_ch1_and_adds_hybrid_share(self) -> None:
@@ -204,6 +206,7 @@ class TestSecondClientHello:
             x25519_priv=ch1.x25519_priv,
             pq_group=w.GROUP_X25519MLKEM768,
             cookie=b"\xaa" * 40,
+            with_x25519_share=False,
         )
         assert ch2.random_bytes == ch1.random_bytes
         assert ch2.session_id == ch1.session_id
@@ -247,6 +250,49 @@ class TestSecondClientHello:
         ch1 = w.build_client_hello("example.test")
         with pytest.raises(w.TlsWireError, match="no X25519MLKEM768 key material"):
             w.hybrid_shared_secret_x25519mlkem768(ch1, server_share)
+
+
+@needs_mlkem
+@pytest.mark.parametrize("group", [w.GROUP_SECP256R1MLKEM768, w.GROUP_MLKEM768])
+def test_generic_hybrid_shared_secret_layouts(group: int) -> None:
+    """ECDH-first layout for SecP256r1MLKEM768; KEM-only for MLKEM768
+    (draft-ietf-tls-ecdhe-mlkem-05 §3, draft-ietf-tls-mlkem-11 §3)."""
+    import oqs
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    spec = w.KEM_GROUP_SPECS[group]
+    if not w.kem_available(spec.kem_alg):
+        pytest.skip(spec.kem_alg)
+    ch = w.build_client_hello("example.test", pq_group=group, with_x25519_share=False)
+    entries = _parse_key_share_entries(ch.handshake_message)
+    assert [g for g, _ in entries] == [group]
+    share = entries[0][1]
+    assert len(share) == spec.client_share_len
+    if spec.ecdh is None:
+        kem_pub = share
+    else:
+        ec_pub, kem_pub = share[: spec.ecdh_pub_len], share[spec.ecdh_pub_len :]
+        assert ec_pub[0] == 0x04  # uncompressed point
+    server_kem = oqs.KeyEncapsulation(spec.kem_alg)
+    ct, kem_ss = server_kem.encap_secret(kem_pub)
+    if spec.ecdh is None:
+        server_share = ct
+        expected = bytes(kem_ss)
+    else:
+        curve = ec.SECP256R1()
+        srv = ec.generate_private_key(curve)
+        peer = ec.EllipticCurvePublicKey.from_encoded_point(curve, ec_pub)
+        ecdh_ss = srv.exchange(ec.ECDH(), peer)
+        srv_pub = srv.public_key().public_bytes(
+            serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+        )
+        server_share = srv_pub + ct
+        expected = ecdh_ss + bytes(kem_ss)
+    assert len(server_share) == spec.server_share_len
+    assert w.hybrid_shared_secret(ch, server_share) == expected
+    with pytest.raises(w.TlsWireError, match="has length"):
+        w.hybrid_shared_secret(ch, server_share[:-1])
 
 
 # ---------------------------------------------------------------------------
@@ -311,7 +357,10 @@ def hrr_only_server() -> Iterator[int]:
 def test_probe_reports_hrr_as_pq_evidence_without_liboqs(
     hrr_only_server: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Simulate a core-only install: no KEM available, so CH1 shares only
+    # X25519 and the HRR cannot be answered with a second ClientHello.
     monkeypatch.setattr(w, "HAVE_MLKEM", False)
+    monkeypatch.setattr(w, "kem_available", lambda _alg: False)
     res = NativeTlsProbe(timeout_seconds=3).probe(
         AuditTarget(host="127.0.0.1", port=hrr_only_server, protocol="tls")
     )
@@ -324,8 +373,8 @@ def test_probe_reports_hrr_as_pq_evidence_without_liboqs(
     assert "liboqs" in res.extras["note"]
 
 
-def test_probe_hrr_for_classical_group_is_malformed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A server demanding a classical group we never share: nothing to learn."""
+def test_probe_hrr_for_unsupported_group_is_malformed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A server demanding a group the probe cannot share (secp521r1): named failure."""
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.bind(("127.0.0.1", 0))
     srv.listen(1)
@@ -434,7 +483,7 @@ def openssl_server(tmp_path: Path):  # type: ignore[no-untyped-def]
     assert _PQ_OPENSSL is not None
     kp, cp = _write_self_signed(tmp_path)
 
-    def start(groups: str) -> tuple[subprocess.Popen[bytes], int]:
+    def start(groups: str, tls_version_flag: str | None) -> tuple[subprocess.Popen[bytes], int]:
         port = _free_port()
         proc = subprocess.Popen(
             [
@@ -446,7 +495,7 @@ def openssl_server(tmp_path: Path):  # type: ignore[no-untyped-def]
                 str(cp),
                 "-key",
                 str(kp),
-                "-tls1_3",
+                tls_version_flag or "-tls1_3",
                 "-groups",
                 groups,
                 "-www",
@@ -460,8 +509,8 @@ def openssl_server(tmp_path: Path):  # type: ignore[no-untyped-def]
 
     procs: list[subprocess.Popen[bytes]] = []
 
-    def factory(groups: str) -> int:
-        proc, port = start(groups)
+    def factory(groups: str, tls_version_flag: str | None = None) -> int:
+        proc, port = start(groups, tls_version_flag)
         procs.append(proc)
         return port
 
@@ -475,12 +524,9 @@ def openssl_server(tmp_path: Path):  # type: ignore[no-untyped-def]
 
 
 @needs_pq_openssl
-def test_hybrid_preferring_server_completes_handshake(openssl_server) -> None:  # type: ignore[no-untyped-def]
-    # OpenSSL 3.5+ group-list semantics: ":" joins groups into one tuple and
-    # the server will use any client key_share within the tuple (no HRR);
-    # "/" separates tuples and makes the server HRR to the first tuple when
-    # the client shared only a group from a later one. This is the lab's
-    # RT-01 "retry to hybrid" configuration (arXiv:2612.05462).
+def test_hybrid_preferring_server_negotiates_directly(openssl_server) -> None:  # type: ignore[no-untyped-def]
+    """Browser-like CH1 shares X25519MLKEM768 and X25519; a server that prefers
+    the hybrid takes it directly — no HelloRetryRequest needed."""
     port = openssl_server("X25519MLKEM768/X25519")
     res = NativeTlsProbe(timeout_seconds=5).probe(
         AuditTarget(host="127.0.0.1", port=port, protocol="tls")
@@ -488,23 +534,96 @@ def test_hybrid_preferring_server_completes_handshake(openssl_server) -> None:  
     assert res.status == "ok", res.error_detail
     assert res.key_exchange_group == "X25519MLKEM768"
     assert res.negotiated_protocol_version == "TLSv1.3"
-    assert res.extras.get("hrr") == "true"
+    assert "hrr" not in res.extras
+    assert res.extras.get("client_hello") == "browser-like"
     assert res.extras.get("handshake_completed") == "true"
+    assert res.extras.get("pq_capable") == "true"
     assert res.signature_algorithm  # Certificate was decrypted and read
     assert res.public_key_algorithm_family == "ec"
 
 
 @needs_pq_openssl
-def test_classical_preferring_server_still_classical_path(openssl_server) -> None:  # type: ignore[no-untyped-def]
-    # Single tuple containing X25519: the server uses our X25519 share, no HRR.
-    port = openssl_server("X25519MLKEM768:X25519")
+@pytest.mark.parametrize(
+    "group_name",
+    ["SecP256r1MLKEM768", "SecP384r1MLKEM1024", "MLKEM512", "MLKEM768", "MLKEM1024"],
+)
+def test_hrr_to_other_pq_groups_completes_handshake(openssl_server, group_name: str) -> None:  # type: ignore[no-untyped-def]
+    """Groups we advertise but do not share in CH1: the server HRRs to them and
+    the probe answers with the right share layout (ECDH-first for the NIST
+    hybrids, ML-KEM-first for X25519MLKEM768, KEM-only for pure ML-KEM)."""
+    spec = next(sp for sp in w.KEM_GROUP_SPECS.values() if sp.name == group_name)
+    if not w.kem_available(spec.kem_alg):
+        pytest.skip(f"liboqs lacks {spec.kem_alg}")
+    port = openssl_server(f"{group_name}/X25519")
+    res = NativeTlsProbe(timeout_seconds=5).probe(
+        AuditTarget(host="127.0.0.1", port=port, protocol="tls")
+    )
+    assert res.status == "ok", res.error_detail
+    assert res.key_exchange_group == group_name
+    assert res.extras.get("hrr") == "true"
+    assert res.extras.get("hrr_requested_group") == group_name
+    assert res.extras.get("handshake_completed") == "true"
+    assert res.extras.get("pq_capable") == "true"
+    assert res.signature_algorithm
+
+
+@needs_pq_openssl
+@pytest.mark.parametrize(
+    ("groups", "kex"), [("prime256v1/X25519", "secp256r1"), ("secp384r1/X25519", "secp384r1")]
+)
+def test_hrr_to_nist_curve_completes_with_ecdhe_share(
+    openssl_server, groups: str, kex: str
+) -> None:  # type: ignore[no-untyped-def]
+    port = openssl_server(groups)
+    res = NativeTlsProbe(timeout_seconds=5).probe(
+        AuditTarget(host="127.0.0.1", port=port, protocol="tls")
+    )
+    assert res.status == "ok", res.error_detail
+    assert res.key_exchange_group == kex
+    assert res.extras.get("hrr") == "true"
+    assert res.extras.get("handshake_completed") == "true"
+    assert res.signature_algorithm
+
+
+@needs_pq_openssl
+def test_classical_preferring_but_capable_server(openssl_server) -> None:  # type: ignore[no-untyped-def]
+    """Server prefers X25519 when offered both shares (lab KX-03 shape):
+    browser-like outcome is classical, but the capability probe shows it
+    CAN do hybrid when offered only X25519MLKEM768."""
+    # "/" makes X25519 its own first preference tuple: the server takes our
+    # X25519 share and never looks at the hybrid (lab KX-03). A single tuple
+    # "X25519:X25519MLKEM768" would follow CLIENT preference and pick the hybrid.
+    port = openssl_server("X25519/X25519MLKEM768")
     res = NativeTlsProbe(timeout_seconds=5).probe(
         AuditTarget(host="127.0.0.1", port=port, protocol="tls")
     )
     assert res.status == "ok", res.error_detail
     assert res.key_exchange_group == "X25519"
     assert "hrr" not in res.extras
+    assert res.extras.get("pq_capable") == "true"
+    assert res.extras.get("pq_capable_group") == "X25519MLKEM768"
     assert res.signature_algorithm
+
+
+@needs_pq_openssl
+def test_classical_only_server_is_not_hybrid_capable(openssl_server) -> None:  # type: ignore[no-untyped-def]
+    port = openssl_server("X25519:prime256v1")
+    res = NativeTlsProbe(timeout_seconds=5).probe(
+        AuditTarget(host="127.0.0.1", port=port, protocol="tls")
+    )
+    assert res.status == "ok", res.error_detail
+    assert res.key_exchange_group == "X25519"
+    assert res.extras.get("pq_capable") == "false"
+
+
+@needs_pq_openssl
+def test_capability_probe_can_be_disabled(openssl_server) -> None:  # type: ignore[no-untyped-def]
+    port = openssl_server("X25519:prime256v1")
+    res = NativeTlsProbe(timeout_seconds=5, capability_probe=False).probe(
+        AuditTarget(host="127.0.0.1", port=port, protocol="tls")
+    )
+    assert res.status == "ok", res.error_detail
+    assert "pq_capable" not in res.extras
 
 
 # ---------------------------------------------------------------------------

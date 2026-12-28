@@ -58,7 +58,8 @@ import struct
 from typing import Final
 
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
@@ -75,6 +76,7 @@ __all__ = [
     "CIPHER_NAMES",
     "GROUP_NAMES",
     "HAVE_MLKEM",
+    "KEM_GROUP_SPECS",
     "PQ_KEX_GROUPS",
     "TLS13_CIPHER_PARAMS",
     "TLS_1_2",
@@ -82,14 +84,18 @@ __all__ = [
     "CertificateInfo",
     "ClientHelloMaterial",
     "HandshakeReader",
+    "KemGroupSpec",
     "ServerHelloInfo",
     "TlsWireError",
     "build_client_hello",
     "cert_sig_algo_friendly_name",
     "decrypt_tls13_record",
     "derive_tls13_server_handshake_keys",
+    "ecdh_shared_secret",
     "hrr_transcript_prefix",
+    "hybrid_shared_secret",
     "hybrid_shared_secret_x25519mlkem768",
+    "kem_available",
     "parse_certificate_message",
     "parse_server_hello",
     "parse_server_key_exchange_named_curve",
@@ -170,13 +176,92 @@ PQ_KEX_GROUPS: Final[frozenset[int]] = frozenset(
     }
 )
 
-#: X25519MLKEM768 share layout (draft-ietf-tls-ecdhe-mlkem §3): client share is
-#: ML-KEM-768 encapsulation key || X25519 public key; server share is
-#: ML-KEM-768 ciphertext || X25519 public key; shared secret is
-#: ML-KEM shared secret || X25519 shared secret.
+
+@dataclasses.dataclass(frozen=True)
+class KemGroupSpec:
+    """Wire layout of a (hybrid) ML-KEM TLS group.
+
+    Sources: draft-ietf-tls-ecdhe-mlkem-05 (May 2026) §3 and
+    draft-ietf-tls-mlkem-11 (Sep 2026) §3. ``kem_first`` is True for
+    X25519MLKEM768 (ML-KEM part first, then X25519) and False for the NIST
+    curve hybrids (ECDH share first, then ML-KEM). Pure ML-KEM groups have
+    no ECDH component. Shared-secret order follows the share order.
+    """
+
+    group: int
+    name: str
+    kem_alg: str  # liboqs mechanism name
+    kem_pk_len: int
+    kem_ct_len: int
+    ecdh: str | None = None  # "x25519" | "p256" | "p384" | None
+    ecdh_pub_len: int = 0
+    ecdh_ss_len: int = 0
+    kem_first: bool = True
+    kem_ss_len: int = 32
+
+    @property
+    def client_share_len(self) -> int:
+        return self.kem_pk_len + self.ecdh_pub_len
+
+    @property
+    def server_share_len(self) -> int:
+        return self.kem_ct_len + self.ecdh_pub_len
+
+
+KEM_GROUP_SPECS: Final[dict[int, KemGroupSpec]] = {
+    GROUP_X25519MLKEM768: KemGroupSpec(
+        GROUP_X25519MLKEM768,
+        "X25519MLKEM768",
+        "ML-KEM-768",
+        1184,
+        1088,
+        ecdh="x25519",
+        ecdh_pub_len=32,
+        ecdh_ss_len=32,
+        kem_first=True,
+    ),
+    GROUP_SECP256R1MLKEM768: KemGroupSpec(
+        GROUP_SECP256R1MLKEM768,
+        "SecP256r1MLKEM768",
+        "ML-KEM-768",
+        1184,
+        1088,
+        ecdh="p256",
+        ecdh_pub_len=65,
+        ecdh_ss_len=32,
+        kem_first=False,
+    ),
+    GROUP_SECP384R1MLKEM1024: KemGroupSpec(
+        GROUP_SECP384R1MLKEM1024,
+        "SecP384r1MLKEM1024",
+        "ML-KEM-1024",
+        1568,
+        1568,
+        ecdh="p384",
+        ecdh_pub_len=97,
+        ecdh_ss_len=48,
+        kem_first=False,
+    ),
+    GROUP_MLKEM512: KemGroupSpec(GROUP_MLKEM512, "MLKEM512", "ML-KEM-512", 800, 768),
+    GROUP_MLKEM768: KemGroupSpec(GROUP_MLKEM768, "MLKEM768", "ML-KEM-768", 1184, 1088),
+    GROUP_MLKEM1024: KemGroupSpec(GROUP_MLKEM1024, "MLKEM1024", "ML-KEM-1024", 1568, 1568),
+}
+
+# Kept for callers/tests that reference the X25519MLKEM768 sizes directly.
 MLKEM768_PUBLIC_KEY_LEN: Final[int] = 1184
 MLKEM768_CIPHERTEXT_LEN: Final[int] = 1088
 X25519_KEY_LEN: Final[int] = 32
+
+
+def kem_available(kem_alg: str) -> bool:
+    """True when liboqs is loaded and enables ``kem_alg`` (e.g. "ML-KEM-768")."""
+    if _oqs is None:
+        return False
+    try:
+        return kem_alg in _oqs.get_enabled_kem_mechanisms()
+    except Exception:
+        return False
+
 
 # Cipher suites
 CIPHER_TLS13_AES_128_GCM_SHA256: Final[int] = 0x1301
@@ -313,6 +398,8 @@ class ClientHelloMaterial:
     pq_group: int | None = None
     #: liboqs KeyEncapsulation holding the ML-KEM secret key for ``pq_group``.
     mlkem_kem: object | None = None
+    #: EC private key (P-256 / P-384) for a NIST-curve hybrid share, if any.
+    ecdh_priv: object | None = None
 
 
 def build_client_hello(
@@ -323,14 +410,31 @@ def build_client_hello(
     x25519_priv: X25519PrivateKey | None = None,
     pq_group: int | None = None,
     cookie: bytes | None = None,
+    with_x25519_share: bool = True,
+    pq_only: bool = False,
+    extra_pq_groups: tuple[int, ...] = (),
+    ec_group: int | None = None,
 ) -> ClientHelloMaterial:
-    """Build a TLS 1.3 / 1.2 dual ClientHello with X25519 key_share.
+    """Build a TLS 1.3 / 1.2 dual ClientHello.
 
-    Offers TLS 1.3 (preferred) and TLS 1.2 (fallback); a small set of
-    AEAD cipher suites for both versions; X25519 + secp256r1 +
-    X25519MLKEM768 in supported_groups (X25519 is the actually-offered
-    key_share); the standard signature_algorithms set; and the modern
-    ``psk_dhe_ke`` exchange mode.
+    Three shapes, selected by the keyword arguments:
+
+    * **browser-like first ClientHello** (``pq_group`` set, both shares):
+      key_share = [``pq_group`` share, X25519 share]. This is what Chrome
+      and Firefox send; a hybrid-capable server negotiates the hybrid
+      group directly, a classical server picks X25519, and no
+      HelloRetryRequest is needed in either case.
+    * **post-HRR second ClientHello** (``pq_group`` set,
+      ``with_x25519_share=False``): key_share = [``pq_group`` share] only,
+      as RFC 8446 §4.2.8 requires. ``random_bytes``, ``session_id`` and
+      ``x25519_priv`` MUST be the first ClientHello's.
+    * **capability probe** (``pq_only=True``): supported_groups and
+      key_share contain only ``pq_group``. A server that completes this
+      handshake supports that group even if it prefers classical when
+      offered both; a server that does not sends handshake_failure.
+
+    ``pq_group=None`` gives the classical-only ClientHello (X25519 share,
+    PQ groups still advertised) used when liboqs is unavailable.
 
     Parameters
     ----------
@@ -342,13 +446,25 @@ def build_client_hello(
         HelloRetryRequest; RFC 8446 §4.1.2 requires CH2 to repeat them.
         Fresh values are generated when omitted.
     pq_group:
-        If ``GROUP_X25519MLKEM768`` and liboqs is available, an
-        X25519MLKEM768 key_share (ML-KEM-768 encapsulation key || X25519
-        public key) is the ONLY key_share entry, as RFC 8446 §4.2.8
-        requires for a post-HRR ClientHello. Any other value raises
-        :class:`TlsWireError`.
+        A group in :data:`KEM_GROUP_SPECS`; a key_share for it is built with
+        liboqs (and ``cryptography`` for the NIST-curve hybrids). Raises
+        :class:`TlsWireError` for unknown groups or when the KEM is not
+        available.
     cookie:
         Cookie from an HRR, echoed verbatim (RFC 8446 §4.2.2).
+    with_x25519_share:
+        Include the plain X25519 key_share alongside ``pq_group``'s.
+    pq_only:
+        Advertise and share only PQ groups (capability probe): all of
+        :data:`KEM_GROUP_SPECS` are advertised, ``pq_group`` first.
+    extra_pq_groups:
+        Additional PQ groups to carry throw-away key_shares for (their
+        secrets are not retained; used by the capability probe so a server
+        that prefers pure ML-KEM or a NIST hybrid can accept without an HRR).
+    ec_group:
+        ``GROUP_SECP256R1`` or ``GROUP_SECP384R1``: carry a classical ECDHE
+        key_share for it (used to answer an HRR that demands a NIST curve).
+        Mutually exclusive with ``pq_group``.
     """
     x25519_priv = x25519_priv or X25519PrivateKey.generate()
     x25519_pub_bytes = x25519_priv.public_key().public_bytes_raw()
@@ -359,23 +475,83 @@ def build_client_hello(
     session_id = session_id if session_id is not None else secrets.token_bytes(32)
 
     mlkem_kem: object | None = None
+    ecdh_priv: object | None = None
     pq_share: bytes | None = None
+    if pq_only and pq_group is None:
+        raise TlsWireError("pq_only requires pq_group", status="malformed")
     if pq_group is not None:
-        if pq_group != GROUP_X25519MLKEM768:
+        spec = KEM_GROUP_SPECS.get(pq_group)
+        if spec is None:
             raise TlsWireError(
                 f"cannot build key_share for group 0x{pq_group:04x}", status="malformed"
             )
-        if not HAVE_MLKEM:
+        if not kem_available(spec.kem_alg):
             raise TlsWireError(
-                "X25519MLKEM768 key_share requires liboqs-python (qwashed[vault])",
+                f"{spec.name} key_share requires liboqs-python with {spec.kem_alg} "
+                "(qwashed[audit-pq])",
                 status="malformed",
             )
-        kem = _oqs.KeyEncapsulation("ML-KEM-768")
-        mlkem_pub = kem.generate_keypair()
-        if len(mlkem_pub) != MLKEM768_PUBLIC_KEY_LEN:  # pragma: no cover - library contract
-            raise TlsWireError("ML-KEM-768 public key has unexpected length", status="malformed")
+        kem = _oqs.KeyEncapsulation(spec.kem_alg)
+        kem_pub = bytes(kem.generate_keypair())
+        if len(kem_pub) != spec.kem_pk_len:  # pragma: no cover - library contract
+            raise TlsWireError(
+                f"{spec.kem_alg} public key has unexpected length", status="malformed"
+            )
         mlkem_kem = kem
-        pq_share = mlkem_pub + x25519_pub_bytes
+        if spec.ecdh is None:
+            pq_share = kem_pub
+        elif spec.ecdh == "x25519":
+            pq_share = kem_pub + x25519_pub_bytes if spec.kem_first else x25519_pub_bytes + kem_pub
+        else:
+            curve = ec.SECP256R1() if spec.ecdh == "p256" else ec.SECP384R1()
+            ec_priv = ec.generate_private_key(curve)
+            ec_pub = ec_priv.public_key().public_bytes(
+                serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+            )
+            if len(ec_pub) != spec.ecdh_pub_len:  # pragma: no cover - library contract
+                raise TlsWireError("EC public point has unexpected length", status="malformed")
+            ecdh_priv = ec_priv
+            pq_share = kem_pub + ec_pub if spec.kem_first else ec_pub + kem_pub
+
+    ec_share: bytes | None = None
+    if ec_group is not None:
+        if pq_group is not None:
+            raise TlsWireError("ec_group and pq_group are mutually exclusive", status="malformed")
+        if ec_group not in (GROUP_SECP256R1, GROUP_SECP384R1):
+            raise TlsWireError(
+                f"cannot build an EC key_share for group 0x{ec_group:04x}", status="malformed"
+            )
+        curve = ec.SECP256R1() if ec_group == GROUP_SECP256R1 else ec.SECP384R1()
+        ec_priv = ec.generate_private_key(curve)
+        ecdh_priv = ec_priv
+        ec_share = ec_priv.public_key().public_bytes(
+            serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+        )
+
+    extra_shares: list[tuple[int, bytes]] = []
+    for g in extra_pq_groups:
+        if g == pq_group:
+            continue
+        xspec = KEM_GROUP_SPECS.get(g)
+        if xspec is None or not kem_available(xspec.kem_alg):
+            continue
+        xkem = _oqs.KeyEncapsulation(xspec.kem_alg)
+        xpub = bytes(xkem.generate_keypair())
+        if xspec.ecdh is None:
+            xshare = xpub
+        elif xspec.ecdh == "x25519":
+            xshare = xpub + x25519_pub_bytes if xspec.kem_first else x25519_pub_bytes + xpub
+        else:
+            xcurve = ec.SECP256R1() if xspec.ecdh == "p256" else ec.SECP384R1()
+            xec = (
+                ec.generate_private_key(xcurve)
+                .public_key()
+                .public_bytes(
+                    serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+                )
+            )
+            xshare = xpub + xec if xspec.kem_first else xec + xpub
+        extra_shares.append((g, xshare))
 
     cipher_suites = b"".join(
         _u16(c)
@@ -399,18 +575,19 @@ def build_client_hello(
     sv = _vec8(_u16(TLS_1_3) + _u16(TLS_1_2))
     extensions.append(_u16(EXT_SUPPORTED_VERSIONS) + _vec16(sv))
 
-    # supported_groups
-    sg = _vec16(
-        b"".join(
-            _u16(g)
-            for g in (
-                GROUP_X25519,
-                GROUP_X25519MLKEM768,
-                GROUP_SECP256R1,
-                GROUP_SECP384R1,
-            )
-        )
-    )
+    # supported_groups. Capability probe: only the PQ group. Browser-like: the
+    # shared PQ group first (client preference), then X25519, the other PQ
+    # groups (so a server that prefers one of them can HRR to it), then the
+    # classical NIST curves. Classical-only CH1 (no liboqs): X25519 first.
+    if pq_only:
+        assert pq_group is not None  # noqa: S101 — checked above
+        groups: list[int] = [pq_group] + [g for g, _ in extra_shares]
+        groups += [g for g in KEM_GROUP_SPECS if g not in groups]
+    else:
+        pq_rest = [g for g in KEM_GROUP_SPECS if g != pq_group]
+        groups = ([pq_group] if pq_group is not None else []) + [GROUP_X25519] + pq_rest
+        groups += [GROUP_SECP256R1, GROUP_SECP384R1]
+    sg = _vec16(b"".join(_u16(g) for g in groups))
     extensions.append(_u16(EXT_SUPPORTED_GROUPS) + _vec16(sg))
 
     # signature_algorithms
@@ -423,10 +600,17 @@ def build_client_hello(
     # selected_group field"). OpenSSL enforces this with an illegal_parameter
     # alert; large CDNs were observed to tolerate an extra X25519 entry, which
     # is why the Dec 7 2026 live runs passed before the s_server test did.
-    if pq_share is not None:
-        ks_entries = _u16(GROUP_X25519MLKEM768) + _vec16(pq_share)
-    else:
-        ks_entries = _u16(GROUP_X25519) + _vec16(x25519_pub_bytes)
+    ks_entries = b""
+    if pq_share is not None and pq_group is not None:
+        ks_entries += _u16(pq_group) + _vec16(pq_share)
+    if ec_share is not None and ec_group is not None:
+        ks_entries += _u16(ec_group) + _vec16(ec_share)
+    for g, xshare in extra_shares:
+        ks_entries += _u16(g) + _vec16(xshare)
+    if with_x25519_share and not pq_only:
+        ks_entries += _u16(GROUP_X25519) + _vec16(x25519_pub_bytes)
+    if not ks_entries:
+        raise TlsWireError("ClientHello would carry no key_share", status="malformed")
     extensions.append(_u16(EXT_KEY_SHARE) + _vec16(_vec16(ks_entries)))
 
     # cookie: echoed from an HRR (RFC 8446 §4.2.2); never sent unsolicited.
@@ -460,6 +644,7 @@ def build_client_hello(
         session_id=session_id,
         pq_group=pq_group,
         mlkem_kem=mlkem_kem,
+        ecdh_priv=ecdh_priv,
     )
 
 
@@ -687,30 +872,69 @@ class HandshakeReader:
 # ---------------------------------------------------------------------------
 
 
+def hybrid_shared_secret(material: ClientHelloMaterial, server_share: bytes) -> bytes:
+    """Derive the TLS 1.3 shared secret for ``material.pq_group`` from the
+    server's key_share, per :data:`KEM_GROUP_SPECS` (ML-KEM decapsulation,
+    plus ECDH for the hybrid groups; concatenated in share order).
+    """
+    if material.pq_group is None or material.mlkem_kem is None:
+        raise TlsWireError("no PQ key material in ClientHello", status="malformed")
+    spec = KEM_GROUP_SPECS[material.pq_group]
+    if len(server_share) != spec.server_share_len:
+        raise TlsWireError(
+            f"{spec.name} server share has length {len(server_share)}, "
+            f"expected {spec.server_share_len}",
+            status="malformed",
+        )
+    if spec.ecdh is None:
+        ct, ecdh_pub = server_share, b""
+    elif spec.kem_first:
+        ct, ecdh_pub = server_share[: spec.kem_ct_len], server_share[spec.kem_ct_len :]
+    else:
+        ecdh_pub, ct = server_share[: spec.ecdh_pub_len], server_share[spec.ecdh_pub_len :]
+
+    kem_ss = bytes(material.mlkem_kem.decap_secret(ct))  # type: ignore[attr-defined]
+    if len(kem_ss) != spec.kem_ss_len:  # pragma: no cover - library contract
+        raise TlsWireError("ML-KEM shared secret has unexpected length", status="malformed")
+
+    if spec.ecdh is None:
+        return kem_ss
+    if spec.ecdh == "x25519":
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
+
+        ecdh_ss = material.x25519_priv.exchange(X25519PublicKey.from_public_bytes(ecdh_pub))
+    else:
+        if material.ecdh_priv is None:
+            raise TlsWireError("no EC key material for NIST hybrid share", status="malformed")
+        curve = ec.SECP256R1() if spec.ecdh == "p256" else ec.SECP384R1()
+        peer = ec.EllipticCurvePublicKey.from_encoded_point(curve, ecdh_pub)
+        ecdh_ss = material.ecdh_priv.exchange(ec.ECDH(), peer)  # type: ignore[attr-defined]
+    if len(ecdh_ss) != spec.ecdh_ss_len:  # pragma: no cover - library contract
+        raise TlsWireError("ECDH shared secret has unexpected length", status="malformed")
+    return kem_ss + ecdh_ss if spec.kem_first else ecdh_ss + kem_ss
+
+
 def hybrid_shared_secret_x25519mlkem768(
     material: ClientHelloMaterial, server_share: bytes
 ) -> bytes:
-    """Derive the X25519MLKEM768 shared secret from the server's key_share.
-
-    ``server_share`` is ML-KEM-768 ciphertext (1088 B) || X25519 public key
-    (32 B); the result is ML-KEM shared secret (32 B) || X25519 shared
-    secret (32 B) (draft-ietf-tls-ecdhe-mlkem §3.2).
-    """
-    if material.mlkem_kem is None or material.pq_group != GROUP_X25519MLKEM768:
+    """X25519MLKEM768 shared secret (thin wrapper over :func:`hybrid_shared_secret`)."""
+    if material.pq_group != GROUP_X25519MLKEM768 or material.mlkem_kem is None:
         raise TlsWireError("no X25519MLKEM768 key material in ClientHello", status="malformed")
-    if len(server_share) != MLKEM768_CIPHERTEXT_LEN + X25519_KEY_LEN:
-        raise TlsWireError(
-            f"X25519MLKEM768 server share has length {len(server_share)}, "
-            f"expected {MLKEM768_CIPHERTEXT_LEN + X25519_KEY_LEN}",
-            status="malformed",
-        )
-    ct = server_share[:MLKEM768_CIPHERTEXT_LEN]
-    x25519_pub = server_share[MLKEM768_CIPHERTEXT_LEN:]
-    mlkem_ss = material.mlkem_kem.decap_secret(ct)  # type: ignore[attr-defined]
-    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
+    return hybrid_shared_secret(material, server_share)
 
-    x25519_ss = material.x25519_priv.exchange(X25519PublicKey.from_public_bytes(x25519_pub))
-    return bytes(mlkem_ss) + x25519_ss
+
+def ecdh_shared_secret(material: ClientHelloMaterial, ec_group: int, server_pub: bytes) -> bytes:
+    """Classical ECDHE shared secret for an HRR-demanded NIST curve share."""
+    if material.ecdh_priv is None:
+        raise TlsWireError("no EC key material in ClientHello", status="malformed")
+    curve = ec.SECP256R1() if ec_group == GROUP_SECP256R1 else ec.SECP384R1()
+    expected = 65 if ec_group == GROUP_SECP256R1 else 97
+    if len(server_pub) != expected:
+        raise TlsWireError(
+            f"EC server share has length {len(server_pub)}, expected {expected}", status="malformed"
+        )
+    peer = ec.EllipticCurvePublicKey.from_encoded_point(curve, server_pub)
+    return bytes(material.ecdh_priv.exchange(ec.ECDH(), peer))  # type: ignore[attr-defined]
 
 
 def hrr_transcript_prefix(ch1_handshake_message: bytes, hash_name: str) -> bytes:

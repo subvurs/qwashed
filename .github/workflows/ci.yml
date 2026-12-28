@@ -180,7 +180,11 @@ jobs:
           curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" -o /tmp/openssl.tar.gz
           tar -xzf /tmp/openssl.tar.gz -C /tmp
           cd "/tmp/openssl-${OPENSSL_VERSION}"
-          ./Configure --prefix="${OPENSSL_PREFIX}" --openssldir="${OPENSSL_PREFIX}/ssl" no-tests no-docs
+          # rpath: the installed binary must load ITS OWN libcrypto (3.6), not the
+          # runner's system OpenSSL 3.0 in /usr/lib (first run failed with
+          # "version `OPENSSL_3.6.0' not found" at the verification step).
+          ./Configure --prefix="${OPENSSL_PREFIX}" --openssldir="${OPENSSL_PREFIX}/ssl" \
+            no-tests no-docs '-Wl,-rpath,$(LIBRPATH)'
           make -j"$(nproc)"
           make install_sw
           "${OPENSSL_PREFIX}/bin/openssl" list -tls-groups | tr ':' '\n' | grep -i mlkem

@@ -151,7 +151,10 @@ jobs:
   pq-conformance:
     name: PQ key-exchange conformance (OpenSSL 3.6 lab shapes)
     runs-on: ubuntu-latest
-    needs: test
+    # Depends on lint only: the macOS arm64 runners are periodically cancelled
+    # for capacity ("job was not acquired by Runner"), and a gate that waits on
+    # the whole test matrix would be skipped every time that happens.
+    needs: lint
     env:
       OPENSSL_VERSION: "3.6.2"
       OPENSSL_PREFIX: /opt/openssl-pq

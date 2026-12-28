@@ -286,13 +286,19 @@ class TestNativeTlsProbe:
         if result.negotiated_protocol_version == "TLSv1.3":
             assert result.key_exchange_group in {"X25519", "X25519MLKEM768"}
         if result.key_exchange_group == "X25519MLKEM768":
-            assert result.extras.get("hrr") == "true"
             if result.extras.get("handshake_completed") == "true":
-                # liboqs present: hybrid handshake completed, Certificate read.
+                # liboqs present: either negotiated directly from the
+                # browser-like ClientHello (0.2.0a3) or completed after an
+                # HRR; Certificate read in both cases.
+                assert (
+                    result.extras.get("client_hello") == "browser-like"
+                    or result.extras.get("hrr") == "true"
+                )
                 assert result.signature_algorithm
             else:
                 # Core-only install (no liboqs): the HRR is reported as
                 # evidence of hybrid support; no Certificate is available.
+                assert result.extras.get("hrr") == "true"
                 assert result.signature_algorithm == ""
                 assert "liboqs" in result.extras.get("note", "")
         else:

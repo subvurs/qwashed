@@ -88,7 +88,7 @@ ProbeStatus = Literal["ok", "unreachable", "malformed", "refused"]
 #:
 #: ``pgp`` and ``smime`` targets are file-only: they read from
 #: :attr:`AuditTarget.key_path` and never touch the network.
-ProtocolKind = Literal["tls", "ssh", "pgp", "smime"]
+ProtocolKind = Literal["tls", "ssh", "pgp", "smime", "eap"]
 
 #: Protocols whose targets are file-only (no host:port). The schema and
 #: probe layers special-case these so a missing / zero port does not fail
@@ -111,6 +111,11 @@ class AuditTarget(StrictBaseModel):
       by ``key_path``. ``host`` is still required (use the key owner's email
       or another stable identifier so the report is human-readable). ``port``
       defaults to 0 and is unused.
+    * **RADIUS / EAP-TLS targets** (``protocol`` is ``"eap"``, v0.2 §3.10):
+      a network target (``host`` + ``port``, conventionally 1812/udp) plus
+      ``secret_env``, the name of the environment variable holding the
+      RADIUS shared secret. The secret itself never appears in the config
+      file or the report.
 
     Parameters
     ----------
@@ -122,9 +127,10 @@ class AuditTarget(StrictBaseModel):
         TCP port (1-65535) for network targets. For file targets, defaults
         to 0 and is ignored.
     protocol:
-        One of ``"tls"``, ``"ssh"``, ``"pgp"``, ``"smime"``. ``ssh`` probing
-        is gated behind the ``[audit-ssh]`` extra. ``pgp`` and ``smime``
-        are file-only and added in v0.2 (§3.2).
+        One of ``"tls"``, ``"ssh"``, ``"pgp"``, ``"smime"``, ``"eap"``.
+        ``ssh`` probing is gated behind the ``[audit-ssh]`` extra. ``pgp``
+        and ``smime`` are file-only and added in v0.2 (§3.2). ``eap`` is
+        the RADIUS / EAP-TLS probe added in v0.2 (§3.10).
     label:
         Optional human-readable identifier carried through to the report
         (e.g. ``"intake-mailserver-prod"``). Useful when many hosts share
@@ -135,6 +141,12 @@ class AuditTarget(StrictBaseModel):
         Whether the path is resolved relative to the audit config or
         absolute is the CLI loader's concern; the schema only validates
         non-emptiness when set.
+    secret_env:
+        For ``protocol == "eap"`` only: name of the environment variable
+        that holds the RADIUS shared secret for this authentication
+        server. Required for ``eap``; rejected for every other protocol.
+        The variable's *value* is read by the probe at run time and is
+        never written to the config, the report, or the logs.
     """
 
     host: Annotated[str, AfterValidator(nonempty_str)]
@@ -142,6 +154,7 @@ class AuditTarget(StrictBaseModel):
     protocol: ProtocolKind = "tls"
     label: str | None = None
     key_path: str | None = None
+    secret_env: str | None = None
 
     @model_validator(mode="after")
     def _validate_protocol_fields(self) -> AuditTarget:
@@ -161,6 +174,17 @@ class AuditTarget(StrictBaseModel):
                     f"protocol={self.protocol!r} does not accept 'key_path' "
                     "(file-only field reserved for pgp/smime targets)",
                 )
+        if self.protocol == "eap":
+            if not self.secret_env or not self.secret_env.strip():
+                raise ValueError(
+                    "protocol='eap' requires 'secret_env' (name of the environment "
+                    "variable holding the RADIUS shared secret)",
+                )
+        elif self.secret_env is not None:
+            raise ValueError(
+                f"protocol={self.protocol!r} does not accept 'secret_env' "
+                "(reserved for eap targets)",
+            )
         return self
 
 

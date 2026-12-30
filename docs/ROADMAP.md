@@ -756,6 +756,31 @@ the weights were designed for.
 - Profile passes the existing monotonic-thresholds + domain-monotonic
   validation invariants.
 
+### 3.10 — RADIUS / EAP-TLS (enterprise Wi-Fi) probe  **M**  ✅ **LANDED 2026-12-30**
+
+**Why:** Enterprise Wi-Fi authentication is a TLS handshake inside EAP,
+and draft-ietf-emu-pqc-eap-tls (WG consensus, Oct 2026) will require
+TLS 1.3 plus a PQ or hybrid key-agreement group for it. No independent
+tool reported what a RADIUS server negotiates; `eapol_test` shows version
+and cipher but not the group. The S/MIME and TLS probes already had every
+building block.
+
+**Scope (landed):**
+- `qwashed.audit.probe_eap.EapTlsProbe`: RADIUS client + EAP-TLS peer +
+  stdlib TLS through memory BIOs; starts EAP-TLS with no client
+  certificate and records version / group / cipher / leaf algorithms
+  from the server's first flight before the rejection.
+- `protocol: eap` targets with `secret_env`; classifier and roadmap
+  branches; `extras.ietf_emu_pqc_eap_tls` compliance verdict (fail-closed
+  when the probe's OpenSSL cannot offer a PQ group).
+- Loopback fake RADIUS/EAP-TLS server in tests; recorded hybrid
+  ServerHello fixture from FreeRADIUS 3.2.8 / OpenSSL 3.5.5.
+
+**Not in scope / open:** over-the-air (EAPOL) capture; RSNE / 802.11bt
+beacon inventory; interoperability beyond FreeRADIUS (Cisco ISE, Aruba
+ClearPass, Microsoft NPS, cloud RADIUS) is untested; client-certificate
+mode (full Access-Accept) exists in the lab probe but is not exposed.
+
 ---
 
 ## 4. Sequencing

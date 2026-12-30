@@ -29,6 +29,6 @@ __all__ = [
     "__version__",
 ]
 
-__version__: str = "0.2.0a3"
+__version__: str = "0.2.0a4"
 __author__: str = "Mark Eatherly"
 __license__: str = "Apache-2.0"

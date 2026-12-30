@@ -26,6 +26,10 @@ def _finding(
             protocol=protocol,
             key_path="/tmp/dummy.key",  # noqa: S108 — placeholder path, never opened
         )
+    elif protocol == "eap":
+        target = AuditTarget(
+            host="radius.example", port=1812, protocol="eap", secret_env="QWASHED_TEST_SECRET"
+        )
     else:
         target = AuditTarget(host="x.example", port=443, protocol=protocol)  # type: ignore[arg-type]
     probe = ProbeResult(
@@ -168,3 +172,21 @@ class TestRoadmapTable:
             | {("smime", c) for c in ("classical", "hybrid_pq", "pq_only", "unknown")}
         )
         assert expected.issubset(keys)
+
+
+def test_every_protocol_category_has_baseline() -> None:
+    """Every (protocol, category) pair the schema admits has roadmap text.
+
+    A protocol added to ``ProtocolKind`` without roadmap baselines would
+    silently produce findings whose only step is the urgency note.
+    """
+    from typing import get_args
+
+    from qwashed.audit.schemas import Category, ProtocolKind
+
+    for protocol in get_args(ProtocolKind):
+        for category in get_args(Category):
+            steps = build_roadmap(
+                _finding(category=category, severity="moderate", protocol=protocol)
+            )
+            assert len(steps) >= 2, (protocol, category, steps)

@@ -11,6 +11,69 @@ Stabilization line for the eventual v0.2.0 release. Tracks the remaining
 v0.2 ROADMAP work items (§3.1 hybrid release signing, §3.3 WG/IPsec,
 §3.7 GPG key, §3.8 benchmarks, §3.9 mesh profile).
 
+## [0.2.0a4] — 2026-12-30 (unreleased; held with 0.2.0a2/a3 until the v0.2 line is complete)
+
+Adds the first probe that looks at enterprise Wi-Fi authentication rather
+than at web or mail endpoints.
+
+### Added
+
+- **RADIUS / EAP-TLS probe** (`qwashed.audit.probe_eap.EapTlsProbe`,
+  ROADMAP §3.10). A target with `protocol: eap` names a RADIUS
+  authentication server (host, UDP port, and `secret_env`, the environment
+  variable holding the shared secret). The probe plays NAS-plus-supplicant,
+  starts EAP-TLS **without any client certificate**, and records what the
+  server negotiates before it rejects the unenrolled peer: TLS version,
+  key-exchange group, cipher suite, and leaf certificate algorithms. The
+  group is read from the plaintext handshake (TLS 1.3 `ServerHello
+  key_share`, TLS 1.2 `ServerKeyExchange`), the chain from the TLS stack
+  after the client-side handshake (1.3) or from the plaintext `Certificate`
+  message (1.2). EAP NAK to type 13 is sent when the server offers PEAP,
+  TTLS or MD5 first. Fragmentation in both directions.
+- `extras.ietf_emu_pqc_eap_tls`: verdict against the normative text of
+  draft-ietf-emu-pqc-eap-tls-04 (TLS 1.3 **and** a PQ or PQ/T hybrid
+  group): `draft-04:pass`, `draft-04:fail:tls_version`,
+  `draft-04:fail:classical_group`, or `draft-04:unknown:…` when the probe's
+  own OpenSSL could not offer a PQ group (fail-closed: a classical result
+  against a classical-only offer proves nothing). Also recorded:
+  `client_offered_groups`, `client_offered_key_shares`, `eap_outcome`,
+  `eap_first_method_offered`, `eap_nak_sent`, `handshake_completed`,
+  `hello_retry_request`, `key_exchange_group_source`, `certificate_source`,
+  `radius_rounds`.
+- Classifier treats `eap` with the TLS algorithm tables (rationale labelled
+  `EAP-TLS`); roadmap gains `(eap, *)` baselines that say what to change on
+  the RADIUS server **and** on the supplicants (Windows 11 ships the hybrid
+  groups disabled; FreeRADIUS 3.2.x ships `tls_max_version = "1.2"`).
+- `AuditTarget.secret_env` (required for `eap`, rejected elsewhere). The
+  secret value is never written to the config, report, or logs.
+- `_tls_wire.certificate_info_from_der`, shared by the TLS and EAP probes.
+- `examples/audit/campus_radius.yaml`.
+- 24 tests (`tests/audit/test_probe_eap.py`): RADIUS framing and both
+  authenticators with tamper detection; the verdict function; a recorded
+  ServerHello from FreeRADIUS 3.2.8 / OpenSSL 3.5.5 that parses to
+  X25519MLKEM768 over TLS 1.3; and a loopback fake RADIUS + EAP-TLS server
+  exercising the TLS 1.3 and TLS 1.2 paths, identity rejection, failure
+  before ServerHello, wrong shared secret, unreachable port, and the
+  fail-closed configuration errors.
+
+### Notes
+
+- **Operator vantage, not over-the-air.** The probe needs the RADIUS shared
+  secret (anyone who can register a NAS can run it) and never touches a
+  Wi-Fi radio. The lab record behind it — FreeRADIUS 3.2.8 on OpenSSL 3.5.5,
+  hybrid / P-256-pinned / TLS 1.2 server arms, `eapol_test` comparison
+  (which reports no key-exchange group) — is in the Subvurs tree,
+  `commercialization/opportunity_path_e_pq_wifi/`. No in-the-wild RADIUS
+  server has been probed with this code yet; interoperability beyond
+  FreeRADIUS is untested.
+- Two readings matter for a readiness report: what the server *can*
+  negotiate (this probe, with OpenSSL ≥ 3.5 offering X25519MLKEM768) and
+  what deployed supplicants *get* (wpa_supplicant 2.11 negotiates TLS 1.2
+  by default even against a hybrid-capable server). Reporting only the
+  first overstates readiness; the roadmap text says so.
+- Golden reports gained a `secret_env: null` field on every target
+  (schema addition; no score or category changed).
+
 ## [0.2.0a3] — 2026-12-27 (unreleased; held with 0.2.0a2 until the v0.2 line is complete)
 
 Completes the post-quantum key-exchange work begun in 0.2.0a2 and adds the

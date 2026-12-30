@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Mark Eatherly
+#
+# Example: enterprise Wi-Fi authentication servers (RADIUS / EAP-TLS).
+#
+# Each `eap` target is a RADIUS server reachable from this host on UDP
+# (1812 by convention). The shared secret is read from the environment
+# variable named in `secret_env` at run time; it never appears in this
+# file or in the report. The probe needs no user account and no client
+# certificate: it starts EAP-TLS, records what the server negotiates, and
+# is rejected. Register this host's address as a client on the RADIUS
+# server first (FreeRADIUS: clients.conf).
+#
+#   export QWASHED_RADIUS_SECRET='...'
+#   qwashed audit run examples/audit/campus_radius.yaml --profile default
+#
+# Read extras.ietf_emu_pqc_eap_tls in the report: "draft-04:pass" means
+# TLS 1.3 with a PQ/hybrid group was negotiated with this probe's offer.
+# Server capability is not the same as what every supplicant gets.
+
+targets:
+  - host: radius1.example.edu
+    port: 1812
+    protocol: eap
+    secret_env: QWASHED_RADIUS_SECRET
+    label: campus-wifi-primary
+  - host: radius2.example.edu
+    port: 1812
+    protocol: eap
+    secret_env: QWASHED_RADIUS_SECRET
+    label: campus-wifi-secondary

@@ -71,6 +71,48 @@ _ROADMAP_BASELINE: Final[dict[tuple[str, Category], list[str]]] = {
         "Until classification is resolved, treat this endpoint as "
         "classical-equivalent and apply the classical-TLS roadmap.",
     ],
+    ("eap", "classical"): [
+        "Enable TLS 1.3 for EAP on the RADIUS server (FreeRADIUS ships "
+        'tls_max_version = "1.2"; draft-ietf-emu-pqc-eap-tls requires 1.3) '
+        "and let OpenSSL >= 3.5 offer its default group list so "
+        "X25519MLKEM768 can be negotiated.",
+        "Enable hybrid key exchange on the supplicants: Windows 11 ships "
+        "the ML-KEM groups disabled (Group Policy / MDM); verify macOS, "
+        "iOS and Android builds in use offer a hybrid group in EAP-TLS. "
+        "A PQ-capable server still negotiates classical with a client "
+        "that does not offer the group.",
+        "Re-run this probe after each change: the verdict in "
+        "extras.ietf_emu_pqc_eap_tls tracks the IETF requirement.",
+        "Plan the certificate side: PQ/T hybrid or ML-DSA RADIUS server "
+        "certificates follow once supplicant OSes validate them (not yet "
+        "the case for Apple in late 2026).",
+        "Track IEEE 802.11bt (PQ AKM suites for Wi-Fi, expected 2028) for "
+        "the WPA3-Personal / SAE side, which this probe does not cover.",
+    ],
+    ("eap", "hybrid_pq"): [
+        "Hybrid PQ key exchange is negotiated with a PQ-capable peer. "
+        "Confirm production supplicants actually offer the group (probe "
+        "with a legacy-shaped offer or capture a real client's EAPOL "
+        "exchange); server capability and negotiated reality differ.",
+        "Keep TLS 1.2 disabled or monitored for EAP: a client capped at "
+        "1.2 drops to classical ECDHE regardless of server policy.",
+        "Track hybrid certificate chains for the RADIUS server once your "
+        "CA and supplicant OSes support them.",
+    ],
+    ("eap", "pq_only"): [
+        "Pure-PQ EAP-TLS is rare in 2026 and will exclude every supplicant "
+        "without the group. Verify this is intentional; the IETF draft "
+        "recommends PQ/T hybrid for interoperability.",
+    ],
+    ("eap", "unknown"): [
+        "Probe could not classify the EAP-TLS negotiation. Check "
+        "extras.eap_outcome and extras.ietf_emu_pqc_eap_tls: a verdict of "
+        "'unknown:probe_tls_stack_offered_no_pq_group' means the probe's "
+        "own OpenSSL (< 3.5) could not offer a PQ group; re-run from a "
+        "host with OpenSSL 3.5 or later.",
+        "Until classification is resolved, treat this server as "
+        "classical-equivalent and apply the classical-EAP roadmap.",
+    ],
     ("ssh", "classical"): [
         "Enable a hybrid post-quantum SSH KEX algorithm such as "
         "sntrup761x25519-sha512@openssh.com or mlkem768x25519-sha256.",
@@ -190,11 +232,18 @@ _ROADMAP_NON_OK: Final[dict[str, list[str]]] = {
         "handshake or PGP / S/MIME key file. Possible causes: wrong "
         "port, plaintext service behind a TLS terminator, captive-"
         "portal interference, truncated or non-key file at key_path, "
-        "or ASCII-armored data with corrupted base64 body.",
+        "or ASCII-armored data with corrupted base64 body. For eap "
+        "targets, also: the RADIUS secret environment variable named in "
+        "secret_env is unset, or the server's EAP framing was invalid.",
     ],
     "refused": [
         "Target actively refused the connection. Verify the service is "
         "running and that the audit host is not on a deny-list.",
+        "For eap targets, refused means the RADIUS authenticators did not "
+        "verify (wrong shared secret in the secret_env variable) or the "
+        "server ended EAP before sending a TLS ServerHello (identity "
+        "rejected outright, EAP-TLS not offered, or server misconfigured); "
+        "error_detail says which.",
     ],
 }
 

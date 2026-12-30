@@ -1138,15 +1138,19 @@ def build_default_probe(*, timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS) -> 
     """Build the Qwashed v0.2 default :class:`MultiplexProbe`.
 
     Wires :class:`NativeTlsProbe` for ``tls``, :class:`PgpProbe` for
-    ``pgp``, and :class:`SmimeProbe` for ``smime``. SSH is omitted and
+    ``pgp``, :class:`SmimeProbe` for ``smime``, and
+    :class:`~qwashed.audit.probe_eap.EapTlsProbe` for ``eap``. SSH is omitted and
     falls through to the multiplex's "no probe registered" branch
     (yields ``malformed`` with an install hint).
     """
+    from qwashed.audit.probe_eap import EapTlsProbe  # local: probe_eap imports this module
+
     return MultiplexProbe(
         {
             "tls": NativeTlsProbe(timeout_seconds=timeout_seconds),
             "pgp": PgpProbe(),
             "smime": SmimeProbe(),
+            "eap": EapTlsProbe(timeout_seconds=timeout_seconds),
         }
     )
 

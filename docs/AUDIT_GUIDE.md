@@ -311,8 +311,9 @@ Each target has:
 |------------|-----------|--------|---------|-------------------------------------------|
 | `host`     | yes       | string |         | DNS name / IPv4 / IPv6 literal for network probes; for file-only protocols (PGP, S/MIME) the key owner's email or label |
 | `port`     | yes       | int    |         | TCP port for network probes; `0` for file-only protocols |
-| `protocol` | no        | enum   | `tls`   | `tls`, `ssh` (v0.1.x), `pgp`, `smime` (v0.2 in development) |
+| `protocol` | no        | enum   | `tls`   | `tls`, `ssh` (v0.1.x), `pgp`, `smime`, `eap` (v0.2 in development) |
 | `key_path` | conditional | string |       | Required for `pgp` and `smime`; relative paths resolve against the config file's directory |
+| `secret_env` | conditional | string |     | Required for `eap`: name of the environment variable holding the RADIUS shared secret. Rejected for other protocols. |
 | `label`    | no        | string |         | Human-readable label that appears in the report |
 
 Example:
@@ -345,7 +346,23 @@ targets:
 > `examples/audit/email_pgp.yaml` and `examples/audit/email_smime.yaml`
 > for templates.
 
-The four bundled examples in `examples/audit/` are valid starting
+> **RADIUS / EAP-TLS probing landed in v0.2.0a4** (ROADMAP §3.10). An
+> `eap` target names the authentication server behind an enterprise
+> Wi-Fi SSID (WPA2/WPA3-Enterprise, 802.1X). Qwashed registers as a NAS
+> with the shared secret from `secret_env`, starts EAP-TLS **without any
+> user credentials or client certificate**, and records what the server
+> negotiates before it rejects the unenrolled peer: TLS version,
+> key-exchange group, cipher suite, and the certificate's algorithms. It
+> never touches a Wi-Fi radio. `extras.ietf_emu_pqc_eap_tls` states
+> whether the negotiation meets draft-ietf-emu-pqc-eap-tls (TLS 1.3 and a
+> PQ/hybrid group); it reads `unknown:…` when the machine running
+> Qwashed has an OpenSSL older than 3.5 and so could not offer a PQ
+> group itself. Two caveats: this is the server's capability, not what
+> every laptop and phone negotiates (older supplicants fall back to
+> TLS 1.2 and classical ECDHE); and the probe has only been exercised
+> against FreeRADIUS so far. Template: `examples/audit/campus_radius.yaml`.
+
+The five bundled examples in `examples/audit/` are valid starting
 points:
 
 ```bash
@@ -353,6 +370,7 @@ qwashed audit run examples/audit/civic_websites.yaml      --profile default
 qwashed audit run examples/audit/journalism_endpoints.yaml --profile journalism
 qwashed audit run examples/audit/healthcare_endpoints.yaml --profile healthcare
 qwashed audit run examples/audit/legal_endpoints.yaml      --profile legal
+QWASHED_RADIUS_SECRET=... qwashed audit run examples/audit/campus_radius.yaml --profile default
 ```
 
 Replace the example hostnames with your own before running for real.

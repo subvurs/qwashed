@@ -181,9 +181,10 @@ def classify_algorithm(
     Parameters
     ----------
     protocol:
-        ``"tls"``, ``"ssh"``, ``"pgp"``, or ``"smime"``.
+        ``"tls"``, ``"eap"``, ``"ssh"``, ``"pgp"``, or ``"smime"``.
     field:
-        For TLS: ``"kex"``, ``"signature"``, or ``"cipher"``.
+        For TLS and EAP (TLS inside EAP): ``"kex"``, ``"signature"``, or
+        ``"cipher"``.
         For SSH: ``"kex"`` or ``"hostkey"``.
         For PGP: ``"public_key"``.
         For S/MIME: ``"public_key"`` or ``"signature"``.
@@ -202,7 +203,7 @@ def classify_algorithm(
     if not name:
         return "unknown"
     t = tables or load_algorithm_tables()
-    if protocol == "tls":
+    if protocol in ("tls", "eap"):
         if field == "kex":
             return t.classify_tls_kex(name)
         if field == "signature":
@@ -257,7 +258,11 @@ def classify(
     t = tables or load_algorithm_tables()
     proto = probe.target.protocol
 
-    if proto == "tls":
+    if proto in ("tls", "eap"):
+        # EAP-TLS / PEAP / TTLS carry an ordinary TLS handshake inside EAP
+        # (§3.10); the algorithm tables are the TLS ones. The label keeps
+        # the two apart in the rationale.
+        label = "TLS" if proto == "tls" else "EAP-TLS"
         kex_cat = t.classify_tls_kex(probe.key_exchange_group)
         sig_cat = t.classify_tls_signature(probe.signature_algorithm)
         cipher_cat = t.classify_tls_cipher(probe.cipher_suite)
@@ -265,10 +270,12 @@ def classify(
         # informational unless KEX/sig also unknown.
         category = _combine(kex_cat, sig_cat)
         rationale = (
-            f"TLS kex={probe.key_exchange_group!r} ({kex_cat}); "
+            f"{label} kex={probe.key_exchange_group!r} ({kex_cat}); "
             f"signature={probe.signature_algorithm!r} ({sig_cat}); "
             f"cipher={probe.cipher_suite!r} ({cipher_cat}) -> {category}"
         )
+        if proto == "eap" and probe.extras.get("ietf_emu_pqc_eap_tls"):
+            rationale += f"; draft-ietf-emu-pqc-eap-tls: {probe.extras['ietf_emu_pqc_eap_tls']}"
     elif proto == "ssh":
         kex_cat = t.classify_ssh_kex(probe.key_exchange_group)
         sig_cat = t.classify_ssh_hostkey(probe.signature_algorithm)

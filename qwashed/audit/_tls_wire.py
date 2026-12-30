@@ -89,6 +89,7 @@ __all__ = [
     "TlsWireError",
     "build_client_hello",
     "cert_sig_algo_friendly_name",
+    "certificate_info_from_der",
     "decrypt_tls13_record",
     "derive_tls13_server_handshake_keys",
     "ecdh_shared_secret",
@@ -156,6 +157,13 @@ GROUP_NAMES: Final[dict[int, str]] = {
     GROUP_SECP256R1: "secp256r1",
     GROUP_SECP384R1: "secp384r1",
     GROUP_SECP521R1: "secp521r1",
+    # Named here so offered-group lists read cleanly; all classical in the tables.
+    0x001E: "X448",
+    0x0100: "ffdhe2048",
+    0x0101: "ffdhe3072",
+    0x0102: "ffdhe4096",
+    0x0103: "ffdhe6144",
+    0x0104: "ffdhe8192",
     GROUP_X25519MLKEM768: "X25519MLKEM768",
     GROUP_SECP256R1MLKEM768: "SecP256r1MLKEM768",
     GROUP_SECP384R1MLKEM1024: "SecP384r1MLKEM1024",
@@ -1182,7 +1190,18 @@ def parse_certificate_message(hs_body: bytes, *, tls13: bool) -> CertificateInfo
     if cur + cert_len > end:
         raise TlsWireError("Certificate first entry overflow", status="malformed")
     leaf_der = hs_body[cur : cur + cert_len]
+    return certificate_info_from_der(leaf_der)
 
+
+def certificate_info_from_der(leaf_der: bytes) -> CertificateInfo:
+    """Describe a DER-encoded leaf certificate the same way
+    :func:`parse_certificate_message` does.
+
+    Shared by the TLS probe (which extracts the leaf from a Certificate
+    handshake message) and the EAP-TLS probe (which obtains the leaf from
+    the TLS stack after an EAP-encapsulated handshake). Raises
+    ``ValueError`` from ``cryptography`` on undecodable input.
+    """
     cert = x509.load_der_x509_certificate(leaf_der)
     oid_dotted = cert.signature_algorithm_oid.dotted_string
     family, bits = _classify_x509_public_key(cert)

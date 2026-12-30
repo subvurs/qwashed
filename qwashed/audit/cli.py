@@ -29,6 +29,14 @@ The audit configuration file is YAML with the following shape::
       - host: bob@example.org
         protocol: smime
         key_path: keys/bob.crt
+      # RADIUS / EAP-TLS authentication server (v0.2 §3.10). The shared
+      # secret is read from the named environment variable at run time
+      # and never stored in the config or the report.
+      - host: radius.example.org
+        port: 1812
+        protocol: eap
+        secret_env: QWASHED_RADIUS_SECRET
+        label: campus-wifi-radius
 
 The CLI is the single point that touches the filesystem and the network.
 Pure logic lives in :mod:`qwashed.audit.pipeline`, the probes, and the
@@ -65,6 +73,7 @@ from qwashed.audit.probe import (
     SslyzeTlsProbe,
     StdlibTlsProbe,
 )
+from qwashed.audit.probe_eap import EapTlsProbe
 from qwashed.audit.profile_loader import (
     available_profiles,
     load_profile,
@@ -268,8 +277,8 @@ def _probe_for_args(args: argparse.Namespace) -> Probe:
       ``[audit-deep]`` extra).
 
     PGP and S/MIME slots are always wired to the file-only
-    :class:`PgpProbe` and :class:`SmimeProbe` -- no flag overrides those
-    in v0.2.
+    :class:`PgpProbe` and :class:`SmimeProbe`, and the ``eap`` slot to
+    :class:`EapTlsProbe` -- no flag overrides those in v0.2.
     """
     timeout = float(getattr(args, "probe_timeout", DEFAULT_TIMEOUT_SECONDS))
     selected = getattr(args, "probe", "native")
@@ -290,6 +299,7 @@ def _probe_for_args(args: argparse.Namespace) -> Probe:
             "tls": tls_probe,
             "pgp": PgpProbe(),
             "smime": SmimeProbe(),
+            "eap": EapTlsProbe(timeout_seconds=timeout),
         }
     )
 

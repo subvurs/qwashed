@@ -2,7 +2,8 @@
 # Copyright 2026 Mark Eatherly
 """``qwashed audit`` -- HNDL (Harvest-Now-Decrypt-Later) Auditor.
 
-Probes TLS / SSH endpoints, classifies their cryptographic posture, scores
+Probes TLS / SSH / RADIUS-EAP endpoints and PGP / S/MIME key files,
+classifies their cryptographic posture, scores
 exposure under a civil-society threat profile, and produces a signed
 migration roadmap.
 

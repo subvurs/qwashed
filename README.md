@@ -234,8 +234,9 @@ For developers and security engineers evaluating Qwashed against alternatives:
   ML-KEM-768 and ML-DSA-65 — are NIST-standardized in FIPS 203 / FIPS 204).
 - **Auditing keys held in HSMs, mobile keychains, or RSA/ECC usage embedded in
   your own codebase.** v0.1 covers TLS and SSH endpoints; v0.2 (in development)
-  adds offline PGP and S/MIME key/cert audit but still does not reach into HSMs
-  or mobile keychains.
+  adds offline PGP and S/MIME key/cert audit and a RADIUS / EAP-TLS probe for
+  enterprise Wi-Fi authentication servers, but still does not reach into HSMs
+  or mobile keychains, and does not listen on any Wi-Fi radio.
 - **Threshold or M-of-N decryption.** Many real journalist-source workflows
   want this. v0.1 does not have it; age plugins do.
 
